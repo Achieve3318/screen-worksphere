@@ -1,4 +1,4 @@
-export type ReceivePhase = 'pending' | 'uploading' | 'complete' | 'declined'
+export type ReceivePhase = 'pending' | 'uploading' | 'complete' | 'declined' | 'failed'
 
 export function ReceiveControl({
   phase,
@@ -15,18 +15,11 @@ export function ReceiveControl({
   onReceive: () => void
   align?: 'start' | 'end'
 }) {
-  const active = phase === 'pending' || phase === 'uploading'
   const percent = total > 0 ? Math.min(100, Math.round((uploaded / total) * 100)) : 35
   return (
     <div
       className={`flex min-w-44 flex-col gap-2 ${align === 'end' ? 'items-end' : 'items-start'}`}
     >
-      {phase === 'pending' ? (
-        <span className="inline-flex items-center gap-2 rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-700">
-          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
-          Waiting for device
-        </span>
-      ) : null}
       {phase === 'uploading' ? (
         <div className="w-full">
           <div className="mb-1 flex items-center justify-between text-[11px] font-semibold text-[#1f8a5b]">
@@ -51,10 +44,15 @@ export function ReceiveControl({
           Declined
         </span>
       ) : null}
+      {phase === 'failed' ? (
+        <span className="rounded-full bg-rose-50 px-3 py-1 text-xs font-semibold text-[var(--sv-danger)]">
+          Device offline or upload failed
+        </span>
+      ) : null}
       <button
         type="button"
         className="rounded-xl bg-[#1f8a5b] px-3 py-1.5 text-xs font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-45"
-        disabled={busy || active}
+        disabled={busy || phase === 'uploading'}
         onClick={onReceive}
       >
         {busy ? 'Sending…' : 'Receive screenshots'}

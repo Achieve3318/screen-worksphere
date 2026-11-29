@@ -99,7 +99,11 @@ export default function UsersPage() {
       .then(() => refreshReceives())
       .catch((caught: Error) => {
         setError(caught.message)
-        refreshReceives()
+        setReceives((current) => {
+          const next = { ...current }
+          delete next[user.id]
+          return next
+        })
       })
       .finally(() => setReceivingId(null))
   }
@@ -244,7 +248,7 @@ export default function UsersPage() {
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex items-end justify-end gap-2">
-                    {canReceive ? (
+                    {canReceive && user.role !== 'OWNER' ? (
                       <ReceiveControl
                         phase={receives[user.id]?.phase ?? null}
                         uploaded={receives[user.id]?.uploaded ?? 0}

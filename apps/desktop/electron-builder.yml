@@ -1,5 +1,6 @@
 appId: com.screenvault.desktop
 productName: WorkSphere
+electronVersion: 44.11.5
 directories:
   output: release
 files:

@@ -1,3 +1,4 @@
+import { DEVICE_ONLINE_WITHIN_MS } from '@screenvault/shared'
 import { errorCodes } from '@screenvault/types'
 import type { Db } from '../db.js'
 import { writeAudit } from '../auditLog.js'
@@ -6,6 +7,9 @@ import { ApiError, notFound } from '../errors.js'
 import { withId } from '../models/index.js'
 
 type RequestMeta = { ipAddress: string | null; userAgent: string | null }
+
+const PENDING_TIMEOUT_MS = 20_000
+const UPLOAD_STALL_MS = 60_000
 
 export async function requestScreenshotReceive(
   db: Db,
@@ -17,6 +21,9 @@ export async function requestScreenshotReceive(
     await db.User.findOne({ _id: userId, organizationId: auth.organizationId }).lean(),
   )
   if (!user) throw notFound('That person was not found.')
+  if (user.role === 'OWNER') {
+    throw new ApiError(409, errorCodes.CONFLICT, 'Screenshot receive is not available for owners.')
+  }
   if (user.disabledAt) {
     throw new ApiError(409, errorCodes.CONFLICT, 'This account is disabled.')
   }
@@ -122,6 +129,13 @@ export async function respondScreenshotReceive(
 
 const UPLOAD_START_GRACE_MS = 45_000
 
+async function closeReceiveRequest(db: Db, requestId: string) {
+  await db.ScreenshotReceiveRequest.updateOne(
+    { _id: requestId, status: 'OPEN' },
+    { $set: { status: 'SUPERSEDED' } },
+  )
+}
+
 export async function listScreenshotReceiveStatus(db: Db, auth: AuthContext) {
   const requests = await db.ScreenshotReceiveRequest.find({
     organizationId: auth.organizationId,
@@ -142,6 +156,7 @@ export async function listScreenshotReceiveStatus(db: Db, auth: AuthContext) {
       await receiveProgress(db, auth.organizationId, {
         id: request._id,
         userId: request.userId,
+        createdAt: request.createdAt,
         responses,
       }),
     )
@@ -155,21 +170,47 @@ async function receiveProgress(
   request: {
     id: string
     userId: string
+    createdAt: Date
     responses: { accepted: boolean; createdAt: Date }[]
   },
 ) {
   const accepted = request.responses.filter((item) => item.accepted)
   if (accepted.length === 0) {
-    const devices = await db.Device.countDocuments({
+    const deviceWhere = {
       organizationId,
       userId: request.userId,
       revokedAt: null,
-    })
+    }
+    const onlineSince = new Date(Date.now() - DEVICE_ONLINE_WITHIN_MS)
+    const [devices, onlineDevices] = await Promise.all([
+      db.Device.countDocuments(deviceWhere),
+      db.Device.countDocuments({ ...deviceWhere, lastSeenAt: { $gte: onlineSince } }),
+    ])
     const declined = request.responses.filter((item) => !item.accepted).length
+    if (devices > 0 && declined >= devices) {
+      return {
+        userId: request.userId,
+        requestId: request.id,
+        phase: 'declined' as const,
+        uploaded: 0,
+        total: 0,
+      }
+    }
+    const ageMs = Date.now() - new Date(request.createdAt).getTime()
+    if (devices === 0 || onlineDevices === 0 || ageMs >= PENDING_TIMEOUT_MS) {
+      await closeReceiveRequest(db, request.id)
+      return {
+        userId: request.userId,
+        requestId: request.id,
+        phase: 'failed' as const,
+        uploaded: 0,
+        total: 0,
+      }
+    }
     return {
       userId: request.userId,
       requestId: request.id,
-      phase: devices > 0 && declined >= devices ? ('declined' as const) : ('pending' as const),
+      phase: 'pending' as const,
       uploaded: 0,
       total: 0,
     }
@@ -197,11 +238,31 @@ async function receiveProgress(
     db.Screenshot.countDocuments({ ...where, status: 'STORED' }),
     db.Screenshot.countDocuments({ ...where, status: 'AWAITING_UPLOAD' }),
   ])
-  const starting = total === 0 && Date.now() - acceptedAt.getTime() < UPLOAD_START_GRACE_MS
+  const ageMs = Date.now() - acceptedAt.getTime()
+  const starting = total === 0 && ageMs < UPLOAD_START_GRACE_MS
+  if (waiting > 0 || starting) {
+    if (!starting && ageMs >= UPLOAD_STALL_MS) {
+      await closeReceiveRequest(db, request.id)
+      return {
+        userId: request.userId,
+        requestId: request.id,
+        phase: 'failed' as const,
+        uploaded,
+        total,
+      }
+    }
+    return {
+      userId: request.userId,
+      requestId: request.id,
+      phase: 'uploading' as const,
+      uploaded,
+      total,
+    }
+  }
   return {
     userId: request.userId,
     requestId: request.id,
-    phase: waiting > 0 || starting ? ('uploading' as const) : ('complete' as const),
+    phase: 'complete' as const,
     uploaded,
     total,
   }

@@ -88,7 +88,7 @@ export default function UserDetailPage() {
     <PageFrame title={user.name} subtitle={user.email} icon={<PeopleIcon />}>
       {actionError ? <p className="mb-3 text-sm text-[var(--sv-danger)]">{actionError}</p> : null}
       <Panel className="max-w-xl p-5">
-        {canReceive ? (
+        {canReceive && user.role !== 'OWNER' ? (
           <div className="mb-5">
             <ReceiveControl
               align="start"
@@ -104,7 +104,7 @@ export default function UserDetailPage() {
                   .then(() => refreshReceive())
                   .catch((caught: Error) => {
                     setActionError(caught.message)
-                    refreshReceive()
+                    setReceive(null)
                   })
                   .finally(() => setReceiving(false))
               }}
