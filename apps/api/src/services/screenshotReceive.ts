@@ -8,8 +8,8 @@ import { withId } from '../models/index.js'
 
 type RequestMeta = { ipAddress: string | null; userAgent: string | null }
 
-const PENDING_TIMEOUT_MS = 20_000
-const UPLOAD_STALL_MS = 60_000
+const PENDING_TIMEOUT_MS = 12_000
+const UPLOAD_STALL_MS = 45_000
 
 export async function requestScreenshotReceive(
   db: Db,
@@ -127,7 +127,7 @@ export async function respondScreenshotReceive(
   return { ok: true as const, accepted }
 }
 
-const UPLOAD_START_GRACE_MS = 45_000
+const UPLOAD_START_GRACE_MS = 10_000
 
 async function closeReceiveRequest(db: Db, requestId: string) {
   await db.ScreenshotReceiveRequest.updateOne(

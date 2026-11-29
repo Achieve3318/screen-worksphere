@@ -66,7 +66,7 @@ export default function UserDetailPage() {
   useEffect(() => {
     if (!canReceive) return
     refreshReceive()
-    const timer = window.setInterval(refreshReceive, 2000)
+    const timer = window.setInterval(refreshReceive, 1000)
     return () => window.clearInterval(timer)
   }, [canReceive, params.id])
   if (error) {

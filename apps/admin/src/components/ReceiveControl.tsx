@@ -52,7 +52,7 @@ export function ReceiveControl({
       <button
         type="button"
         className="rounded-xl bg-[#1f8a5b] px-3 py-1.5 text-xs font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-45"
-        disabled={busy || phase === 'uploading'}
+        disabled={busy || (phase === 'uploading' && total > 0)}
         onClick={onReceive}
       >
         {busy ? 'Sending…' : 'Receive screenshots'}

@@ -141,7 +141,7 @@ export class DesktopRuntime {
     }
     this.hooks.push(setInterval(() => void this.health(), 15_000))
     this.hooks.push(setInterval(() => void this.watchChat(), 4_000))
-    this.hooks.push(setInterval(() => void this.watchReceive(), 4_000))
+    this.hooks.push(setInterval(() => void this.watchReceive(), 1_500))
     this.hooks.push(
       setInterval(() => {
         if (!this.profile || !this.accessToken || this.revoked) return
@@ -527,7 +527,7 @@ export class DesktopRuntime {
     await this.upload(true)
   }
 
-  private async upload(automatic: boolean): Promise<boolean> {
+  private async upload(automatic: boolean, concurrency = 3): Promise<boolean> {
     if (this.uploading || !this.accessToken || this.revoked) return false
     if (!this.online) {
       this.message = 'Offline — screenshots stay encrypted on this computer.'
@@ -544,7 +544,7 @@ export class DesktopRuntime {
       result = await runUpload({
         queue: this.queue,
         signal: this.uploadAbort.signal,
-        concurrency: 3,
+        concurrency,
         decrypt: (encrypted, id) => decryptScreenshot(encrypted, this.key(), screenshotAad(id)),
         readFile: (file) => readFile(file),
         onProgress: (progress) => {
@@ -644,7 +644,7 @@ export class DesktopRuntime {
   private async followPendingReceiveUpload(): Promise<void> {
     if (!this.pendingReceiveUpload || this.uploading) return
     this.pendingReceiveUpload = false
-    await this.upload(false)
+    await this.upload(false, 6)
   }
 
   async reportShutdown(): Promise<void> {
@@ -998,7 +998,7 @@ export class DesktopRuntime {
       this.message = 'Uploading screenshots for your administrator.'
       this.publish()
       if (this.uploading) this.pendingReceiveUpload = true
-      else await this.upload(false)
+      else await this.upload(false, 6)
     } catch {
       // The next check retries if the request is still waiting.
     } finally {

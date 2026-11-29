@@ -84,7 +84,7 @@ export default function UsersPage() {
   useEffect(() => {
     if (!canReceive) return
     refreshReceives()
-    const timer = window.setInterval(refreshReceives, 2000)
+    const timer = window.setInterval(refreshReceives, 1000)
     return () => window.clearInterval(timer)
   }, [canReceive])
 
