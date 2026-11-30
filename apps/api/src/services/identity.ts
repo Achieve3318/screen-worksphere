@@ -527,6 +527,35 @@ export async function updateUser(
   return getUser(db, auth, userId)
 }
 
+export async function resetUserPassword(
+  db: Db,
+  auth: AuthContext,
+  userId: string,
+  password: string,
+  meta: RequestMeta,
+) {
+  const user = await db.User.findOne({ _id: userId, organizationId: auth.organizationId }).lean()
+  if (!user) throw notFound()
+  if (user.role === 'OWNER' && auth.role !== 'OWNER') {
+    throw forbidden('Only the owner can reset the owner password.')
+  }
+  await db.User.findByIdAndUpdate(userId, { $set: { passwordHash: await hashPassword(password) } })
+  await db.RefreshToken.updateMany(
+    { userId, revokedAt: null },
+    { $set: { revokedAt: new Date() } },
+  )
+  await writeAudit(db, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'user.password_reset',
+    resourceType: 'user',
+    resourceId: userId,
+    metadata: { email: user.email },
+    ...meta,
+  })
+  return { ok: true as const }
+}
+
 export async function deleteUser(
   db: Db,
   storage: ScreenshotStorage,

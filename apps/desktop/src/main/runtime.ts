@@ -80,11 +80,12 @@ export class DesktopRuntime {
   private lastDailyNotice = 0
   private weeklyNoticeKey = ''
   private reminding = false
-  private chatWatching = false
   private receiveChecking = false
   private pendingReceiveUpload = false
-  private chatNoticeReady = false
-  private readonly chatSeen = new Map<string, string>()
+  private socket: WebSocket | null = null
+  private socketStop = true
+  private socketRetry: NodeJS.Timeout | null = null
+  private readonly handledReceiveIds = new Set<string>()
   private dailySubmitted = false
   private weeklySubmitted = false
   private dailyConfirmed = false
@@ -139,22 +140,13 @@ export class DesktopRuntime {
         this.message = error instanceof Error ? error.message : 'Sign-in could not be restored.'
       }
     }
-    this.hooks.push(setInterval(() => void this.health(), 15_000))
-    this.hooks.push(setInterval(() => void this.watchChat(), 4_000))
-    this.hooks.push(setInterval(() => void this.watchReceive(), 1_500))
-    this.hooks.push(
-      setInterval(() => {
-        if (!this.profile || !this.accessToken || this.revoked) return
-        void this.syncPolicy().catch((error: unknown) => {
-          console.error('Organization policy could not be refreshed.', error)
-        })
-      }, 10_000),
-    )
     this.hooks.push(setInterval(() => void this.periodic(), 60_000))
+    if (this.accessToken) this.connectRealtime()
     this.publish()
   }
 
   shutdown(): void {
+    this.disconnectRealtime()
     this.stopTimers()
     for (const timer of this.hooks) clearInterval(timer)
     this.flushSegment()
@@ -304,11 +296,13 @@ export class DesktopRuntime {
     await this.reportPreviousExit()
     await this.markRunning()
     await this.resumeMonitoring()
+    this.connectRealtime()
     this.publish()
   }
 
   async logout(): Promise<void> {
     this.stop()
+    this.disconnectRealtime()
     const refresh = await this.readRefreshToken()
     if (refresh) {
       await this.request('/api/v1/auth/logout', {
@@ -331,8 +325,7 @@ export class DesktopRuntime {
     this.weeklyConfirmed = false
     this.dailyAnswers = []
     this.weeklyAnswers = []
-    this.chatSeen.clear()
-    this.chatNoticeReady = false
+    this.handledReceiveIds.clear()
     this.publish()
   }
 
@@ -863,33 +856,36 @@ export class DesktopRuntime {
   private async syncPolicy(): Promise<void> {
     this.syncing = true
     this.publish()
-    let fieldsChanged = false
     try {
       const response = await this.request('/api/v1/policy')
       const body: unknown = await response.json()
       if (!response.ok) throw await errorFrom(response, body)
-      const parsed = policySchema.parse(body)
-      const fieldsKey = JSON.stringify({
-        daily: parsed.dailyReportFields,
-        weekly: parsed.weeklyReportFields,
-      })
-      fieldsChanged = fieldsKey !== this.reportFieldsKey
-      this.reportFieldsKey = fieldsKey
-      if (fieldsChanged) this.weeklyNoticeKey = ''
-      const previous = this.policy
-      this.policy = parsed
-      this.lastSyncAt = new Date().toISOString()
-      const effect = policyTransition(previous, parsed, this.monitoring)
-      if (effect.stop) {
-        this.stop()
-        this.message = 'Screenshot capture was turned off by your organization.'
-      } else if (effect.reschedule) {
-        this.scheduleCapture()
-      }
+      this.applyPolicy(policySchema.parse(body))
     } finally {
       this.syncing = false
       this.publish()
     }
+  }
+
+  private applyPolicy(parsed: PolicyView): void {
+    const fieldsKey = JSON.stringify({
+      daily: parsed.dailyReportFields,
+      weekly: parsed.weeklyReportFields,
+    })
+    const fieldsChanged = fieldsKey !== this.reportFieldsKey
+    this.reportFieldsKey = fieldsKey
+    if (fieldsChanged) this.weeklyNoticeKey = ''
+    const previous = this.policy
+    this.policy = parsed
+    this.lastSyncAt = new Date().toISOString()
+    const effect = policyTransition(previous, parsed, this.monitoring)
+    if (effect.stop) {
+      this.stop()
+      this.message = 'Screenshot capture was turned off by your organization.'
+    } else if (effect.reschedule) {
+      this.scheduleCapture()
+    }
+    this.publish()
     if (fieldsChanged) void this.remindReports()
   }
 
@@ -939,39 +935,87 @@ export class DesktopRuntime {
     }
   }
 
-  private async watchChat(): Promise<void> {
-    if (this.chatWatching || !this.profile || !this.accessToken || this.revoked) return
-    this.chatWatching = true
-    try {
-      const response = await this.request('/api/v1/chat/inbox')
-      const body = (await response.json().catch(() => null)) as {
-        items?: {
-          id?: string
-          name?: string
-          incomingBody?: string | null
-          incomingAt?: string | null
-        }[]
-      } | null
-      if (!response.ok || !body?.items) return
-      if (!this.chatNoticeReady) {
-        for (const person of body.items) {
-          if (person.id && person.incomingAt) this.chatSeen.set(person.id, person.incomingAt)
-        }
-        this.chatNoticeReady = true
-        return
+  private connectRealtime(): void {
+    this.socketStop = false
+    this.openRealtime()
+  }
+
+  private disconnectRealtime(): void {
+    this.socketStop = true
+    if (this.socketRetry) {
+      clearTimeout(this.socketRetry)
+      this.socketRetry = null
+    }
+    const socket = this.socket
+    this.socket = null
+    if (socket && socket.readyState === WebSocket.OPEN) socket.close()
+    else if (socket) socket.close()
+    this.online = false
+  }
+
+  private openRealtime(): void {
+    if (this.socketStop || !this.accessToken || this.revoked) return
+    if (this.socketRetry) {
+      clearTimeout(this.socketRetry)
+      this.socketRetry = null
+    }
+    if (this.socket) {
+      const previous = this.socket
+      this.socket = null
+      previous.close()
+    }
+    const base = new URL(this.settings.apiUrl)
+    const wsUrl = new URL('/api/v1/ws', base)
+    wsUrl.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
+    wsUrl.searchParams.set('token', this.accessToken)
+    const socket = new WebSocket(wsUrl)
+    this.socket = socket
+    socket.addEventListener('open', () => {
+      if (this.socket !== socket) return
+      this.online = true
+      this.publish()
+      void this.watchReceive()
+    })
+    socket.addEventListener('close', () => {
+      if (this.socket === socket) this.socket = null
+      this.online = false
+      this.publish()
+      if (!this.socketStop && this.accessToken && !this.revoked) {
+        this.socketRetry = setTimeout(() => this.openRealtime(), 3_000)
       }
-      for (const person of body.items) {
-        if (!person.id || !person.incomingAt || !person.incomingBody || !person.name) continue
-        if (this.chatSeen.get(person.id) === person.incomingAt) continue
-        this.chatSeen.set(person.id, person.incomingAt)
-        const text = person.incomingBody.trim()
-        if (!text) continue
-        this.notify(text.length > 240 ? `${text.slice(0, 237)}...` : text, person.name)
+    })
+    socket.addEventListener('error', () => {
+      // close handler performs reconnect
+    })
+    socket.addEventListener('message', (event) => {
+      void this.onRealtimeMessage(String(event.data))
+    })
+  }
+
+  private async onRealtimeMessage(raw: string): Promise<void> {
+    let message: { type?: string; request?: { id?: string }; policy?: unknown } | null = null
+    try {
+      message = JSON.parse(raw) as {
+        type?: string
+        request?: { id?: string }
+        policy?: unknown
       }
     } catch {
-      // The next check retries a missed chat notification.
-    } finally {
-      this.chatWatching = false
+      return
+    }
+    if (message?.type === 'ping') {
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        this.socket.send(JSON.stringify({ type: 'pong' }))
+      }
+      return
+    }
+    if (message?.type === 'receive.pending' && message.request?.id) {
+      await this.handleReceiveRequest(message.request.id)
+      return
+    }
+    if (message?.type === 'policy' && message.policy) {
+      const parsed = policySchema.safeParse(message.policy)
+      if (parsed.success) this.applyPolicy(parsed.data)
     }
   }
 
@@ -985,6 +1029,18 @@ export class DesktopRuntime {
       } | null
       const requestId = body?.request?.id
       if (!response.ok || !requestId) return
+      await this.handleReceiveRequest(requestId)
+    } catch {
+      // Socket reconnect or the next push retries.
+    } finally {
+      this.receiveChecking = false
+    }
+  }
+
+  private async handleReceiveRequest(requestId: string): Promise<void> {
+    if (this.handledReceiveIds.has(requestId) || !this.accessToken || this.revoked) return
+    this.handledReceiveIds.add(requestId)
+    try {
       const ack = await this.request(`/api/v1/screenshot-receives/${requestId}/respond`, {
         method: 'POST',
         json: { accepted: true },
@@ -1000,9 +1056,7 @@ export class DesktopRuntime {
       if (this.uploading) this.pendingReceiveUpload = true
       else await this.upload(false, 6)
     } catch {
-      // The next check retries if the request is still waiting.
-    } finally {
-      this.receiveChecking = false
+      this.handledReceiveIds.delete(requestId)
     }
   }
 
@@ -1012,19 +1066,6 @@ export class DesktopRuntime {
     } catch {
       // Notifications are optional and must never block the app.
     }
-  }
-
-  private async health(): Promise<void> {
-    try {
-      const response = await fetch(new URL('/health', this.settings.apiUrl), {
-        signal: AbortSignal.timeout(4000),
-      })
-      this.online = response.ok
-    } catch {
-      this.online = false
-    }
-    this.noteMissingFiles()
-    this.publish()
   }
 
   private noteMissingFiles(): void {
@@ -1104,6 +1145,7 @@ export class DesktopRuntime {
       await this.forgetOtherAccounts()
       this.noteMissingFiles()
     }
+    if (!this.socketStop) this.openRealtime()
   }
 
   private async request(

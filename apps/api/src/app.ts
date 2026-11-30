@@ -2,6 +2,7 @@ import cookie from '@fastify/cookie'
 import cors from '@fastify/cors'
 import helmet from '@fastify/helmet'
 import rateLimit from '@fastify/rate-limit'
+import websocket from '@fastify/websocket'
 import {
   auditQuerySchema,
   captureActivityQuerySchema,
@@ -14,6 +15,7 @@ import {
   monitoringSessionsSchema,
   paymentSummaryQuerySchema,
   policySchema,
+  passwordSchema,
   errorCodes,
   refreshSchema,
   registerSchema,
@@ -29,6 +31,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { z } from 'zod'
 import {
   authenticate,
+  loadAuth,
   requireAction,
   requireAuth,
   requireDevice,
@@ -36,6 +39,7 @@ import {
 } from './context.js'
 import type { AppDeps } from './context.js'
 import { ApiError, sendError } from './errors.js'
+import { RealtimeHub } from './realtime.js'
 import * as chat from './services/chat.js'
 import * as identity from './services/identity.js'
 import * as payments from './services/payments.js'
@@ -91,7 +95,13 @@ function limit(max: number, timeWindow: string, disabled: boolean) {
   return { config: { rateLimit: disabled ? false : { max, timeWindow } } }
 }
 
-export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
+export async function buildApp(
+  depsInput: Omit<AppDeps, 'realtime'> & { realtime?: RealtimeHub },
+): Promise<FastifyInstance> {
+  const deps: AppDeps = {
+    ...depsInput,
+    realtime: depsInput.realtime ?? new RealtimeHub(),
+  }
   const app = Fastify({
     trustProxy: deps.env.trustProxy,
     bodyLimit: deps.env.MAX_UPLOAD_BYTES,
@@ -137,6 +147,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     allowedHeaders: ['Authorization', 'Content-Type', 'X-Checksum-Sha256', 'X-Screenvault-Client'],
   })
   await app.register(cookie)
+  await app.register(websocket)
   await app.register(rateLimit, {
     global: true,
     max: deps.env.rateLimitDisabled ? 100_000 : 600,
@@ -156,6 +167,54 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     ok: true,
     service: 'screenvault-api',
   }))
+
+  app.get(
+    '/api/v1/ws',
+    { websocket: true, config: { rateLimit: false } },
+    async (socket, request) => {
+      const query = z.object({ token: z.string().min(1) }).safeParse(request.query)
+      if (!query.success) {
+        socket.close(4401, 'Missing token')
+        return
+      }
+      let auth
+      try {
+        auth = await loadAuth(deps.db, deps.env, `Bearer ${query.data.token}`)
+      } catch {
+        socket.close(4401, 'Unauthorized')
+        return
+      }
+      deps.realtime.add(socket, auth)
+      if (auth.deviceId) {
+        void identity.getPolicy(deps.db, auth.organizationId).then((policy) => {
+          if (socket.readyState === socket.OPEN) {
+            socket.send(JSON.stringify({ type: 'policy', policy }))
+          }
+        })
+      }
+      const ping = setInterval(() => {
+        if (socket.readyState === socket.OPEN) {
+          try {
+            socket.send(JSON.stringify({ type: 'ping' }))
+          } catch {
+            clearInterval(ping)
+          }
+        } else {
+          clearInterval(ping)
+        }
+      }, 25_000)
+      socket.on('close', () => clearInterval(ping))
+      socket.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+        let message: { type?: string } | null = null
+        try {
+          message = JSON.parse(String(raw)) as { type?: string }
+        } catch {
+          return
+        }
+        if (message?.type === 'pong') return
+      })
+    },
+  )
 
   app.post(
     '/api/v1/auth/login',
@@ -324,6 +383,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return identity.updateUser(deps.db, auth, params.id, body, meta(request))
   })
 
+  app.post('/api/v1/users/:id/password', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'users:write')
+    const params = z.object({ id: z.string().uuid() }).parse(request.params)
+    const body = z.object({ password: passwordSchema }).parse(request.body)
+    return identity.resetUserPassword(deps.db, auth, params.id, body.password, meta(request))
+  })
+
   app.delete('/api/v1/users/:id', async (request) => {
     const auth = requireAuth(request)
     requireAction(auth, 'users:write')
@@ -349,7 +416,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const auth = requireAuth(request)
     requireAction(auth, 'users:write')
     const params = z.object({ id: z.string().uuid() }).parse(request.params)
-    return receive.requestScreenshotReceive(deps.db, auth, params.id, meta(request))
+    return receive.requestScreenshotReceive(
+      deps.db,
+      auth,
+      params.id,
+      meta(request),
+      deps.realtime,
+    )
   })
 
   app.get('/api/v1/screenshot-receives', async (request) => {
@@ -375,6 +448,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       params.id,
       body.accepted,
       meta(request),
+      deps.realtime,
     )
   })
 
@@ -401,7 +475,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const auth = requireAuth(request)
     requireAction(auth, 'policy:write')
     const body = policySchema.parse(request.body)
-    return identity.updatePolicy(deps.db, auth, body, meta(request))
+    const policy = await identity.updatePolicy(deps.db, auth, body, meta(request))
+    deps.realtime.notifyOrganization(auth.organizationId, { type: 'policy', policy })
+    return policy
   })
 
   app.get('/api/v1/reports/status', async (request) => {
@@ -612,7 +688,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       const auth = requireAuth(request)
       const deviceId = requireDevice(auth)
       const body = uploadSessionSchema.parse(request.body)
-      return shots.createUploadSession(deps.db, auth, deviceId, body.items)
+      const result = await shots.createUploadSession(deps.db, auth, deviceId, body.items)
+      void receive.publishReceiveStatusForUser(
+        deps.db,
+        auth.organizationId,
+        auth.userId,
+        deps.realtime,
+      )
+      return result
     },
   )
 
@@ -649,7 +732,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       const deviceId = requireDevice(auth)
       const params = z.object({ id: z.string().uuid() }).parse(request.params)
       const body = completeScreenshotSchema.parse(request.body)
-      return shots.completeScreenshot(
+      const result = await shots.completeScreenshot(
         deps.db,
         deps.storage,
         auth,
@@ -657,6 +740,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         params.id,
         body.checksum,
       )
+      void receive.publishReceiveStatusForUser(
+        deps.db,
+        auth.organizationId,
+        auth.userId,
+        deps.realtime,
+      )
+      return result
     },
   )
 

@@ -5,6 +5,7 @@ import { ListPagination, pageOf, useListPage } from '../../components/ListPagina
 import { PageFrame, Panel } from '../../components/PageFrame'
 import { ReceiveControl, type ReceivePhase } from '../../components/ReceiveControl'
 import { api, type SessionUser } from '../../lib/api'
+import { connectRealtime } from '../../lib/realtime'
 
 type UserRow = {
   id: string
@@ -32,6 +33,8 @@ export default function UsersPage() {
   const [form, setForm] = useState({ name: '', email: '', password: '', role: 'MEMBER' })
   const [teamName, setTeamName] = useState('')
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
+  const [resettingId, setResettingId] = useState<string | null>(null)
+  const [nextPassword, setNextPassword] = useState('')
   const [viewerRole, setViewerRole] = useState<SessionUser['role'] | null>(null)
   const [receivingId, setReceivingId] = useState<string | null>(null)
   const [receives, setReceives] = useState<
@@ -84,8 +87,29 @@ export default function UsersPage() {
   useEffect(() => {
     if (!canReceive) return
     refreshReceives()
-    const timer = window.setInterval(refreshReceives, 1000)
-    return () => window.clearInterval(timer)
+    return connectRealtime({
+      onReceiveStatus: (items) => {
+        const next: Record<string, { phase: ReceivePhase; uploaded: number; total: number }> = {}
+        for (const item of items) {
+          next[item.userId] = {
+            phase: item.phase,
+            uploaded: item.uploaded,
+            total: item.total,
+          }
+        }
+        setReceives(next)
+      },
+      onReceiveOne: (item) => {
+        setReceives((current) => ({
+          ...current,
+          [item.userId]: {
+            phase: item.phase,
+            uploaded: item.uploaded,
+            total: item.total,
+          },
+        }))
+      },
+    })
   }, [canReceive])
 
   function receiveScreenshots(user: UserRow) {
@@ -257,7 +281,76 @@ export default function UsersPage() {
                         onReceive={() => receiveScreenshots(user)}
                       />
                     ) : null}
-                    {user.role === 'OWNER' ? null : pendingDelete === user.id ? (
+                    {canReceive && (user.role !== 'OWNER' || viewerRole === 'OWNER') ? (
+                      resettingId === user.id ? (
+                        <form
+                          className="flex items-center gap-2"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            if (
+                              nextPassword.length < 10 ||
+                              !/[A-Za-z]/.test(nextPassword) ||
+                              !/[0-9]/.test(nextPassword)
+                            ) {
+                              setError(
+                                'Password must be at least 10 characters and include a letter and a number.',
+                              )
+                              return
+                            }
+                            setError(null)
+                            void api(`/api/v1/users/${user.id}/password`, {
+                              method: 'POST',
+                              body: JSON.stringify({ password: nextPassword }),
+                            })
+                              .then(() => {
+                                setResettingId(null)
+                                setNextPassword('')
+                              })
+                              .catch((caught: Error) => setError(caught.message))
+                          }}
+                        >
+                          <input
+                            className="w-44 rounded-lg border border-[#e6ece8] bg-[#f7faf8] px-2 py-1"
+                            type="password"
+                            placeholder="New password"
+                            autoComplete="new-password"
+                            value={nextPassword}
+                            onChange={(event) => setNextPassword(event.target.value)}
+                            aria-label={`New password for ${user.name}`}
+                          />
+                          <button
+                            type="submit"
+                            className="rounded-xl bg-[#1f8a5b] px-3 py-1.5 text-xs font-semibold text-white"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded-xl border border-[#e6ece8] bg-white px-3 py-1.5 text-xs"
+                            onClick={() => {
+                              setResettingId(null)
+                              setNextPassword('')
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rounded-xl border border-[#e6ece8] bg-white px-3 py-1.5 text-xs font-semibold text-[#16382f]"
+                          onClick={() => {
+                            setResettingId(user.id)
+                            setNextPassword('')
+                            setPendingDelete(null)
+                          }}
+                        >
+                          Reset password
+                        </button>
+                      )
+                    ) : null}
+                    {user.role === 'OWNER' ? null : (
+                      pendingDelete === user.id ? (
                       <button
                         type="button"
                         className="rounded-xl bg-[var(--sv-danger)] px-3 py-1.5 text-xs font-semibold text-white shadow-sm"
@@ -279,6 +372,7 @@ export default function UsersPage() {
                       >
                         Delete
                       </button>
+                    )
                     )}
                   </div>
                 </td>

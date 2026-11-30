@@ -5,6 +5,7 @@ import { writeAudit } from '../auditLog.js'
 import type { AuthContext } from '../context.js'
 import { ApiError, notFound } from '../errors.js'
 import { withId } from '../models/index.js'
+import type { RealtimeHub, ReceiveStatusItem } from '../realtime.js'
 
 type RequestMeta = { ipAddress: string | null; userAgent: string | null }
 
@@ -16,6 +17,7 @@ export async function requestScreenshotReceive(
   auth: AuthContext,
   userId: string,
   meta: RequestMeta,
+  realtime?: RealtimeHub,
 ) {
   const user = withId(
     await db.User.findOne({ _id: userId, organizationId: auth.organizationId }).lean(),
@@ -46,11 +48,67 @@ export async function requestScreenshotReceive(
     metadata: { requestId: row.id },
     ...meta,
   })
+  const createdAt = created.createdAt.toISOString()
+  realtime?.notifyUserDevices(auth.organizationId, user.id, {
+    type: 'receive.pending',
+    request: {
+      id: row.id,
+      requestedAt: createdAt,
+      requestedByName: auth.name,
+    },
+  })
+  const status: ReceiveStatusItem = {
+    userId: user.id,
+    requestId: row.id,
+    phase: 'pending',
+    uploaded: 0,
+    total: 0,
+  }
+  realtime?.notifyReceiveWatchers(auth.organizationId, {
+    type: 'receive.status.one',
+    item: status,
+  })
+  scheduleReceiveTimeout(db, auth.organizationId, row.id, user.id, realtime)
   return {
     id: row.id,
     userId: user.id,
-    createdAt: created.createdAt.toISOString(),
+    createdAt,
   }
+}
+
+function scheduleReceiveTimeout(
+  db: Db,
+  organizationId: string,
+  requestId: string,
+  userId: string,
+  realtime?: RealtimeHub,
+) {
+  setTimeout(() => {
+    void (async () => {
+      const request = await db.ScreenshotReceiveRequest.findOne({
+        _id: requestId,
+        organizationId,
+        status: 'OPEN',
+      }).lean()
+      if (!request) return
+      const accepted = await db.ScreenshotReceiveResponse.exists({
+        requestId,
+        accepted: true,
+      })
+      if (accepted) return
+      await closeReceiveRequest(db, requestId)
+      realtime?.notifyReceiveWatchers(organizationId, {
+        type: 'receive.status.one',
+        item: {
+          userId,
+          requestId,
+          phase: 'failed',
+          uploaded: 0,
+          total: 0,
+        },
+      })
+    })()
+  }, PENDING_TIMEOUT_MS).unref()
 }
 
 export async function pendingScreenshotReceive(db: Db, auth: AuthContext) {
@@ -87,6 +145,7 @@ export async function respondScreenshotReceive(
   requestId: string,
   accepted: boolean,
   meta: RequestMeta,
+  realtime?: RealtimeHub,
 ) {
   if (!auth.deviceId) throw notFound()
   const request = withId(
@@ -124,7 +183,35 @@ export async function respondScreenshotReceive(
     metadata: { requestId, deviceId: auth.deviceId },
     ...meta,
   })
+  await publishReceiveStatusForUser(db, auth.organizationId, auth.userId, realtime)
   return { ok: true as const, accepted }
+}
+
+export async function publishReceiveStatusForUser(
+  db: Db,
+  organizationId: string,
+  userId: string,
+  realtime?: RealtimeHub,
+): Promise<void> {
+  if (!realtime) return
+  const request = await db.ScreenshotReceiveRequest.findOne({
+    organizationId,
+    userId,
+    status: 'OPEN',
+  })
+    .sort({ createdAt: -1 })
+    .lean()
+  if (!request) return
+  const responses = await db.ScreenshotReceiveResponse.find({ requestId: request._id })
+    .select('accepted createdAt')
+    .lean()
+  const item = await receiveProgress(db, organizationId, {
+    id: request._id,
+    userId: request.userId,
+    createdAt: request.createdAt,
+    responses,
+  })
+  realtime.notifyReceiveWatchers(organizationId, { type: 'receive.status.one', item })
 }
 
 const UPLOAD_START_GRACE_MS = 10_000

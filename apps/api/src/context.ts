@@ -7,12 +7,14 @@ import type { Env } from './env.js'
 import { ApiError, forbidden, unauthorized } from './errors.js'
 import { withId } from './models/index.js'
 import { verifyAccessToken } from './security.js'
+import type { RealtimeHub } from './realtime.js'
 import type { ScreenshotStorage } from './storage.js'
 
 export type AppDeps = {
   db: Db
   storage: ScreenshotStorage
   env: Env
+  realtime: RealtimeHub
 }
 
 declare module 'fastify' {

@@ -1,7 +1,7 @@
 'use client'
 
 import { Progress } from 'antd'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { ListPagination, pageOf, useListPage } from '../../components/ListPagination'
 import { api, authorizedBlob } from '../../lib/api'
 
@@ -49,25 +49,23 @@ export default function ScreenshotsPage() {
   const [month, setMonth] = useState(() => startOfMonth(new Date()))
   const [day, setDay] = useState(today)
   const [userId, setUserId] = useState('')
-  const [deviceId, setDeviceId] = useState('')
-  const [teamId, setTeamId] = useState('')
   const [items, setItems] = useState<EventItem[]>([])
   const [days, setDays] = useState<DayActivity[]>([])
   const [users, setUsers] = useState<Option[]>([])
-  const [devices, setDevices] = useState<Option[]>([])
-  const [teams, setTeams] = useState<Option[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [open, setOpen] = useState<{ eventIndex: number; shotIndex: number } | null>(null)
   const [search, setSearch] = useState('')
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
   const [newestFirst, setNewestFirst] = useState(true)
-  const [me, setMe] = useState<{ name: string } | null>(null)
+  const [me, setMe] = useState<{ id: string; name: string } | null>(null)
+  const [meReady, setMeReady] = useState(false)
 
   useEffect(() => {
-    void api<{ name: string }>('/api/v1/auth/me')
+    void api<{ id: string; name: string }>('/api/v1/auth/me')
       .then(setMe)
       .catch(() => undefined)
+      .finally(() => setMeReady(true))
   }, [])
 
   useEffect(() => {
@@ -82,16 +80,17 @@ export default function ScreenshotsPage() {
   }, [])
 
   useEffect(() => {
-    void api<{ items: Option[] }>('/api/v1/users')
-      .then((body) => setUsers(body.items))
-      .catch(() => undefined)
-    void api<{ items: Option[] }>('/api/v1/devices')
-      .then((body) => setDevices(body.items))
-      .catch(() => undefined)
-    void api<{ items: Option[] }>('/api/v1/teams')
-      .then((body) => setTeams(body.items))
+    void api<{ items: Array<Option & { role: string }> }>('/api/v1/users')
+      .then((body) => setUsers(body.items.filter((user) => user.role !== 'OWNER')))
       .catch(() => undefined)
   }, [])
+
+  useEffect(() => {
+    if (!meReady || users.length === 0) return
+    if (userId && users.some((user) => user.id === userId)) return
+    const mine = me && users.some((user) => user.id === me.id) ? me.id : users[0]!.id
+    setUserId(mine)
+  }, [meReady, me, userId, users])
 
   useEffect(() => {
     const range = activityRange(month)
@@ -100,9 +99,8 @@ export default function ScreenshotsPage() {
       to: range.to.toISOString(),
       timeZone,
     })
-    if (userId) params.set('userId', userId)
-    if (deviceId) params.set('deviceId', deviceId)
-    if (teamId) params.set('teamId', teamId)
+    if (!userId) return
+    params.set('userId', userId)
     let cancelled = false
     void api<{ days: DayActivity[] }>(`/api/v1/capture-activity?${params.toString()}`)
       .then((body) => {
@@ -114,7 +112,7 @@ export default function ScreenshotsPage() {
     return () => {
       cancelled = true
     }
-  }, [month, userId, deviceId, teamId, timeZone])
+  }, [month, userId, timeZone])
 
   useEffect(() => {
     const params = new URLSearchParams({
@@ -122,9 +120,12 @@ export default function ScreenshotsPage() {
       from: new Date(`${day}T00:00:00`).toISOString(),
       to: new Date(`${day}T23:59:59.999`).toISOString(),
     })
-    if (userId) params.set('userId', userId)
-    if (deviceId) params.set('deviceId', deviceId)
-    if (teamId) params.set('teamId', teamId)
+    if (!userId) {
+      setLoading(false)
+      setItems([])
+      return
+    }
+    params.set('userId', userId)
     const controller = new AbortController()
     let cancelled = false
     setLoading(true)
@@ -156,7 +157,7 @@ export default function ScreenshotsPage() {
       cancelled = true
       controller.abort()
     }
-  }, [day, userId, deviceId, teamId])
+  }, [day, userId])
 
   const activity = useMemo(() => new Map(days.map((entry) => [entry.date, entry])), [days])
   const selected = activity.get(day)
@@ -188,13 +189,6 @@ export default function ScreenshotsPage() {
   }, [items, query])
   const note = [...visible].reverse().find((event) => event.workNote)?.workNote ?? null
   const program = topProgram(visible)
-  const flat = useMemo(
-    () =>
-      visible.flatMap((event, eventIndex) =>
-        event.screenshots.map((shot, shotIndex) => ({ event, eventIndex, shot, shotIndex })),
-      ),
-    [visible],
-  )
   const orderedShots = useMemo(() => {
     const rows = visible.map((event, eventIndex) => ({ event, eventIndex }))
     return rows.sort((left, right) => {
@@ -203,7 +197,7 @@ export default function ScreenshotsPage() {
     })
   }, [visible, newestFirst])
   const [shotPageNumber, setShotPage] = useListPage(
-    `${day}|${userId}|${deviceId}|${teamId}|${search}|${newestFirst}`,
+    `${day}|${userId}|${search}|${newestFirst}`,
     orderedShots.length,
     8,
   )
@@ -262,29 +256,7 @@ export default function ScreenshotsPage() {
 
       <div className="px-6 py-4">
         <div className="mb-3 flex justify-end">
-          <div className="grid gap-2 sm:grid-cols-3">
-            <Filter
-              value={userId}
-              onChange={setUserId}
-              empty="All people"
-              options={users}
-              icon="people"
-            />
-            <Filter
-              value={deviceId}
-              onChange={setDeviceId}
-              empty="All devices"
-              options={devices}
-              icon="monitor"
-            />
-            <Filter
-              value={teamId}
-              onChange={setTeamId}
-              empty="All teams"
-              options={teams}
-              icon="team"
-            />
-          </div>
+          <Filter value={userId} onChange={setUserId} options={users} />
         </div>
 
         <div className="overflow-hidden rounded-3xl border border-[#e6ece8] bg-white shadow-[0_10px_30px_-24px_rgba(22,56,47,0.45)]">
@@ -308,7 +280,6 @@ export default function ScreenshotsPage() {
                 onChange={(event) => setUserId(event.target.value)}
                 aria-label="Person"
               >
-                <option value="">Everyone</option>
                 {users.map((user) => (
                   <option key={user.id} value={user.id}>
                     {user.name}
@@ -434,10 +405,8 @@ export default function ScreenshotsPage() {
       </div>
       {open ? (
         <Viewer
-          items={flat}
-          start={flat.findIndex(
-            (item) => item.eventIndex === open.eventIndex && item.shotIndex === open.shotIndex,
-          )}
+          events={visible}
+          start={open.eventIndex}
           onClose={() => setOpen(null)}
         />
       ) : null}
@@ -681,15 +650,6 @@ function MonitorIcon() {
   )
 }
 
-function TeamIcon() {
-  return (
-    <svg {...iconProps()}>
-      <path d="M4 7h16v12H4Z" />
-      <path d="M8 7V5h8v2" />
-    </svg>
-  )
-}
-
 function GridIcon() {
   return (
     <svg {...iconProps()}>
@@ -724,28 +684,23 @@ function ExpandIcon() {
 function Filter({
   value,
   onChange,
-  empty,
   options,
-  icon,
 }: {
   value: string
   onChange: (value: string) => void
-  empty: string
   options: Option[]
-  icon: 'people' | 'monitor' | 'team'
 }) {
   return (
-    <label className="relative block">
+    <label className="relative block min-w-44">
       <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#7d8f86]">
-        {icon === 'people' ? <PeopleIcon /> : icon === 'monitor' ? <MonitorIcon /> : <TeamIcon />}
+        <PeopleIcon />
       </span>
       <select
         className="w-full rounded-xl border border-[#e6ece8] bg-white py-2 pr-3 pl-9 text-sm"
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        aria-label={empty}
+        aria-label="Person"
       >
-        <option value="">{empty}</option>
         {options.map((option) => (
           <option key={option.id} value={option.id}>
             {option.name}
@@ -1080,66 +1035,141 @@ function Thumb({ path, fallback, alt }: { path: string; fallback?: string; alt: 
   )
 }
 
+function clampPan(
+  x: number,
+  y: number,
+  zoom: number,
+  stage: HTMLElement | null,
+  content: HTMLElement | null,
+) {
+  if (!stage || !content || zoom <= 1) return { x: 0, y: 0 }
+  const maxX = Math.max(0, (content.offsetWidth * zoom - stage.clientWidth) / 2)
+  const maxY = Math.max(0, (content.offsetHeight * zoom - stage.clientHeight) / 2)
+  return {
+    x: Math.min(maxX, Math.max(-maxX, x)),
+    y: Math.min(maxY, Math.max(-maxY, y)),
+  }
+}
+
 function Viewer({
-  items,
+  events,
   start,
   onClose,
 }: {
-  items: { event: EventItem; shot: Shot }[]
+  events: EventItem[]
   start: number
   onClose: () => void
 }) {
   const [index, setIndex] = useState(Math.max(0, start))
   const [zoom, setZoom] = useState(1)
-  const [url, setUrl] = useState<string | null>(null)
-  const current = items[index]
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [dragging, setDragging] = useState(false)
+  const [urls, setUrls] = useState<Record<string, string>>({})
+  const stageRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const dragRef = useRef<{ pointerId: number; x: number; y: number; panX: number; panY: number } | null>(
+    null,
+  )
+  const current = events[index]
+  const shots = current
+    ? [...current.screenshots].sort((left, right) => left.displayIndex - right.displayIndex)
+    : []
+  const shotKey = shots.map((shot) => shot.id).join(',')
   useEffect(() => {
-    if (!current) return
+    if (!current || shots.length === 0) return
     const controller = new AbortController()
-    let objectUrl = ''
     let active = true
-    setUrl(null)
-    void authorizedBlob(
-      `${current.shot.contentPath}${current.shot.contentPath.includes('?') ? '&' : '?'}download=0`,
-      controller.signal,
+    const created: string[] = []
+    setUrls({})
+    void Promise.all(
+      shots.map(async (shot) => {
+        const blob = await authorizedBlob(
+          `${shot.contentPath}${shot.contentPath.includes('?') ? '&' : '?'}download=0`,
+          controller.signal,
+        )
+        const objectUrl = URL.createObjectURL(blob)
+        created.push(objectUrl)
+        return [shot.id, objectUrl] as const
+      }),
     )
-      .then((blob) => {
-        if (!active) return
-        objectUrl = URL.createObjectURL(blob)
-        setUrl(objectUrl)
+      .then((pairs) => {
+        if (!active) {
+          for (const objectUrl of created) URL.revokeObjectURL(objectUrl)
+          return
+        }
+        setUrls(Object.fromEntries(pairs))
       })
       .catch(() => undefined)
     return () => {
       active = false
       controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      for (const objectUrl of created) URL.revokeObjectURL(objectUrl)
     }
-  }, [current])
+  }, [current, shotKey])
+  useEffect(() => {
+    const node = stageRef.current
+    if (!node) return
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const step = event.deltaY > 0 ? -0.15 : 0.15
+      setZoom((value) => Math.min(3, Math.max(1, Math.round((value + step) * 100) / 100)))
+    }
+    node.addEventListener('wheel', onWheel, { passive: false })
+    return () => node.removeEventListener('wheel', onWheel)
+  }, [])
+  useEffect(() => {
+    setPan((currentPan) => {
+      const next = clampPan(currentPan.x, currentPan.y, zoom, stageRef.current, contentRef.current)
+      return next.x === currentPan.x && next.y === currentPan.y ? currentPan : next
+    })
+  }, [zoom])
+  function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (zoom <= 1 || event.button !== 0) return
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // Pointer capture is unavailable for this event.
+    }
+    dragRef.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      panX: pan.x,
+      panY: pan.y,
+    }
+    setDragging(true)
+  }
+  function onPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    setPan(
+      clampPan(
+        drag.panX + event.clientX - drag.x,
+        drag.panY + event.clientY - drag.y,
+        zoom,
+        stageRef.current,
+        contentRef.current,
+      ),
+    )
+  }
+  function endDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!dragRef.current || dragRef.current.pointerId !== event.pointerId) return
+    dragRef.current = null
+    setDragging(false)
+  }
   if (!current) return null
-  const monitors = current.event.screenshots
+  const ready = shots.length > 0 && shots.every((shot) => urls[shot.id])
   return (
     <div className="fixed inset-0 z-20 flex flex-col bg-stone-950/95 text-stone-100">
       <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div>
-          <p className="font-semibold">{programLabel(current.event)}</p>
+          <p className="font-semibold">{programLabel(current)}</p>
           <p className="text-sm text-stone-400">
-            {current.event.user.name} · {formatTime(current.event.capturedAt)} ·{' '}
-            {current.event.device.name}
+            {current.user.name} · {formatTime(current.capturedAt)} · {current.device.name}
+            {shots.length > 1 ? ` · ${shots.length} displays` : ''}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {monitors.map((shot) => (
-            <button
-              key={shot.id}
-              className="rounded-full border border-white/20 px-3 py-1 text-xs"
-              onClick={() => {
-                const next = items.findIndex((item) => item.shot.id === shot.id)
-                if (next >= 0) setIndex(next)
-              }}
-            >
-              {shot.displayName || `Display ${shot.displayIndex + 1}`}
-            </button>
-          ))}
           <button
             className="rounded-full border border-white/20 px-3 py-1 text-xs"
             onClick={() => setZoom((value) => Math.max(1, value - 0.25))}
@@ -1155,24 +1185,39 @@ function Viewer({
           <button
             className="rounded-full border border-white/20 px-3 py-1 text-xs"
             disabled={index === 0}
-            onClick={() => setIndex((value) => value - 1)}
+            onClick={() => {
+              setZoom(1)
+              setIndex((value) => value - 1)
+            }}
           >
             Previous
           </button>
           <button
             className="rounded-full border border-white/20 px-3 py-1 text-xs"
-            disabled={index === items.length - 1}
-            onClick={() => setIndex((value) => value + 1)}
+            disabled={index === events.length - 1}
+            onClick={() => {
+              setZoom(1)
+              setIndex((value) => value + 1)
+            }}
           >
             Next
           </button>
-          <a
+          <button
             className="rounded-full border border-white/20 px-3 py-1 text-xs"
-            href={url ?? undefined}
-            download
+            disabled={!ready}
+            onClick={() => {
+              shots.forEach((shot, shotIndex) => {
+                const href = urls[shot.id]
+                if (!href) return
+                const link = document.createElement('a')
+                link.href = href
+                link.download = `${current.device.name}-${formatTime(current.capturedAt)}-${shotIndex + 1}.webp`
+                link.click()
+              })
+            }}
           >
             Download
-          </a>
+          </button>
           <button
             className="rounded-full bg-white px-3 py-1 text-xs text-stone-900"
             onClick={onClose}
@@ -1181,14 +1226,34 @@ function Viewer({
           </button>
         </div>
       </header>
-      <div className="grid flex-1 place-items-center overflow-auto p-4">
-        {url ? (
-          <img
-            src={url}
-            alt={programLabel(current.event)}
-            style={{ transform: `scale(${zoom})` }}
-            className="max-h-[80vh] max-w-full object-contain"
-          />
+      <div
+        ref={stageRef}
+        className={`grid flex-1 place-items-center overflow-hidden p-4 ${zoom > 1 ? 'touch-none' : ''} ${dragging ? 'cursor-grabbing' : zoom > 1 ? 'cursor-grab' : ''}`}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        {ready ? (
+          <div
+            ref={contentRef}
+            className="flex w-full max-w-[96vw] items-center justify-center gap-3"
+            style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+          >
+            {shots.map((shot) => (
+              <figure key={shot.id} className="min-w-0 flex-1">
+                <img
+                  src={urls[shot.id]}
+                  alt={shot.displayName || `Display ${shot.displayIndex + 1}`}
+                  draggable={false}
+                  className="max-h-[78vh] w-full object-contain select-none"
+                />
+                <figcaption className="mt-2 text-center text-xs text-stone-400">
+                  {shot.displayName || `Display ${shot.displayIndex + 1}`}
+                </figcaption>
+              </figure>
+            ))}
+          </div>
         ) : (
           <p>Loading full screenshot…</p>
         )}

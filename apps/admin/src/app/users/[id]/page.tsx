@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { PageFrame, Panel } from '../../../components/PageFrame'
 import { ReceiveControl, type ReceivePhase } from '../../../components/ReceiveControl'
 import { api, type SessionUser } from '../../../lib/api'
+import { connectRealtime } from '../../../lib/realtime'
 
 type UserDetail = {
   id: string
@@ -66,8 +67,24 @@ export default function UserDetailPage() {
   useEffect(() => {
     if (!canReceive) return
     refreshReceive()
-    const timer = window.setInterval(refreshReceive, 1000)
-    return () => window.clearInterval(timer)
+    return connectRealtime({
+      onReceiveOne: (item) => {
+        if (item.userId !== params.id) return
+        setReceive({
+          phase: item.phase,
+          uploaded: item.uploaded,
+          total: item.total,
+        })
+      },
+      onReceiveStatus: (items) => {
+        const match = items.find((item) => item.userId === params.id)
+        setReceive(
+          match
+            ? { phase: match.phase, uploaded: match.uploaded, total: match.total }
+            : null,
+        )
+      },
+    })
   }, [canReceive, params.id])
   if (error) {
     return (
