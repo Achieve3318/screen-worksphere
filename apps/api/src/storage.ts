@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile, access } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, rm, writeFile, access } from 'node:fs/promises'
 import path from 'node:path'
 import {
   DeleteObjectCommand,
@@ -92,10 +92,19 @@ export class LocalFilesystemStorage implements ScreenshotStorage {
     const full = this.resolve(key)
     await mkdir(path.dirname(full), { recursive: true })
     const temporary = `${full}.${randomUUID()}.tmp`
-    await writeFile(temporary, body)
-    await writeFile(`${full}.content-type`, contentType)
-    const { rename } = await import('node:fs/promises')
-    await rename(temporary, full)
+    const typeTemporary = `${full}.${randomUUID()}.type.tmp`
+    try {
+      await writeFile(temporary, body)
+      await writeFile(typeTemporary, contentType)
+      // Windows often locks a new file for a moment (Defender, indexer). A single
+      // rename then fails with EBUSY and the whole screenshot upload is retried.
+      await replaceFile(temporary, full)
+      await replaceFile(typeTemporary, `${full}.content-type`)
+    } catch (error) {
+      await rm(temporary, { force: true })
+      await rm(typeTemporary, { force: true })
+      throw error
+    }
   }
 
   async get(key: string): Promise<StoredObject | null> {
@@ -243,6 +252,47 @@ export class S3CompatibleStorage implements ScreenshotStorage {
       { expiresIn: ttlSeconds },
     )
   }
+}
+
+const REPLACE_DELAYS_MS = [0, 50, 100, 200, 400, 800, 1600, 3200]
+
+function errorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
+}
+
+function isReplaceRetry(error: unknown): boolean {
+  const code = errorCode(error)
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'EEXIST'
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Rename a finished temp file onto its destination, waiting out Windows file locks. */
+async function replaceFile(temporary: string, destination: string): Promise<void> {
+  let last: unknown
+  for (const delay of REPLACE_DELAYS_MS) {
+    if (delay) await delayMs(delay)
+    try {
+      await rename(temporary, destination)
+      return
+    } catch (error) {
+      last = error
+      if (!isReplaceRetry(error)) throw error
+      // Destination already exists, or it is locked. Copy overwrites; a lock is retried.
+      try {
+        await copyFile(temporary, destination)
+      } catch (copyError) {
+        last = copyError
+        if (!isReplaceRetry(copyError)) throw copyError
+        continue
+      }
+      await rm(temporary, { force: true }).catch(() => undefined)
+      return
+    }
+  }
+  throw last
 }
 
 function isNotFound(error: unknown): boolean {

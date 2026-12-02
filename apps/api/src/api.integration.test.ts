@@ -645,6 +645,11 @@ describe('storage tokens', () => {
     await expect(storage.put('../secret', Buffer.from('no'), 'text/plain')).rejects.toThrow(
       /Invalid storage key/,
     )
+    await storage.put('orgs/a/originals/shot', Buffer.from('first'), 'image/webp')
+    await storage.put('orgs/a/originals/shot', Buffer.from('replaced'), 'image/webp')
+    const stored = await storage.get('orgs/a/originals/shot')
+    expect(stored?.body.toString()).toBe('replaced')
+    expect(stored?.contentType).toBe('image/webp')
     await rm(dir, { recursive: true, force: true })
   })
 })
