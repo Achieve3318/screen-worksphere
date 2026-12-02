@@ -513,6 +513,93 @@ describe('api', () => {
     })
     expect(memberDenied.statusCode).toBe(403)
   })
+
+  it('accepts the valid screenshots when another item in the batch is rejected', async () => {
+    const owner = await seedOwner(harness.db, 'batch')
+    const enrolled = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/enroll',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        email: owner.user.email,
+        password,
+        device: { name: 'Batch', platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(enrolled.statusCode).toBe(200)
+    const deviceToken = enrolled.json().accessToken as string
+    const image = await makeImage()
+    const goodId = randomUUID()
+    const badId = randomUUID()
+    const item = {
+      displayId: 'display-1',
+      displayName: 'Primary',
+      width: 12,
+      height: 8,
+      originalWidth: 12,
+      originalHeight: 8,
+      scaleFactor: 1,
+      fileSize: image.fileSize,
+      checksum: image.checksum,
+      contentType: 'image/webp',
+      timezone: 'UTC',
+      workNote: null,
+      idle: false,
+      encryptionVersion: 1,
+    }
+    const session = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/upload-sessions',
+      headers: { authorization: `Bearer ${deviceToken}` },
+      payload: {
+        items: [
+          {
+            ...item,
+            screenshotId: goodId,
+            captureEventId: randomUUID(),
+            displayIndex: 0,
+            capturedAt: new Date().toISOString(),
+          },
+          {
+            ...item,
+            screenshotId: badId,
+            captureEventId: randomUUID(),
+            displayIndex: 1,
+            capturedAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          },
+        ],
+      },
+    })
+    expect(session.statusCode).toBe(200)
+    const items = session.json().items as {
+      screenshotId: string
+      status: string
+      failureCode?: string
+    }[]
+    expect(items).toEqual([
+      { screenshotId: goodId, status: 'accepted' },
+      { screenshotId: badId, status: 'rejected', failureCode: 'validation' },
+    ])
+    const put = await harness.app.inject({
+      method: 'PUT',
+      url: `/api/v1/screenshots/${goodId}/content`,
+      headers: {
+        authorization: `Bearer ${deviceToken}`,
+        'content-type': 'image/webp',
+        'x-checksum-sha256': image.checksum,
+      },
+      payload: image.body,
+    })
+    expect(put.statusCode).toBe(200)
+    const complete = await harness.app.inject({
+      method: 'POST',
+      url: `/api/v1/screenshots/${goodId}/complete`,
+      headers: { authorization: `Bearer ${deviceToken}` },
+      payload: { checksum: image.checksum },
+    })
+    expect(complete.statusCode).toBe(200)
+    expect(complete.json().status).toBe('stored')
+  })
 })
 
 describe('api rate limits', () => {

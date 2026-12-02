@@ -16,7 +16,8 @@ export class UploadHttpError extends Error {
 
 export type UploadItemResult = {
   screenshotId: string
-  status: 'accepted' | 'already_stored' | 'awaiting_complete'
+  status: 'accepted' | 'already_stored' | 'awaiting_complete' | 'rejected'
+  failureCode?: string
 }
 
 export type UploadTransport = {
@@ -39,7 +40,16 @@ export type UploadProgress = {
   totalBytes: number
 }
 
-const PERMANENT = new Set(['integrity', 'too_large', 'conflict', 'missing_file', 'forbidden'])
+const PERMANENT = new Set([
+  'integrity',
+  'too_large',
+  'conflict',
+  'missing_file',
+  'forbidden',
+  'validation',
+])
+const SPLIT_STATUSES = new Set([400, 409, 413])
+const ACTIVITY_MS_MAX = 7 * 24 * 60 * 60 * 1000
 
 export async function runUpload(options: {
   queue: ScreenshotQueue
@@ -83,7 +93,7 @@ export async function runUpload(options: {
 }
 
 async function uploadChunk(
-  rows: LocalShot[],
+  inputRows: LocalShot[],
   options: {
     queue: ScreenshotQueue
     transport: UploadTransport
@@ -96,6 +106,21 @@ async function uploadChunk(
   },
   progress: UploadProgress,
 ): Promise<{ uploaded: number; failed: number; cancelled: boolean; revoked: boolean }> {
+  let failed = 0
+  const rows: LocalShot[] = []
+  for (const row of inputRows) {
+    if (options.signal.aborted) return { uploaded: 0, failed, cancelled: true, revoked: false }
+    const sized = await withReadableSize(row, options)
+    if (!sized) {
+      failed += 1
+      progress.completedFiles += 1
+      options.onProgress?.(progress)
+      continue
+    }
+    rows.push(sized)
+  }
+  if (rows.length === 0) return { uploaded: 0, failed, cancelled: false, revoked: false }
+
   let session: { items: UploadItemResult[] }
   try {
     session = await withRetry(
@@ -105,17 +130,31 @@ async function uploadChunk(
   } catch (error) {
     if (isSessionExpired(error)) throw error
     if (isAbort(error) || options.signal.aborted)
-      return { uploaded: 0, failed: 0, cancelled: true, revoked: false }
+      return { uploaded: 0, failed, cancelled: true, revoked: false }
     if (error instanceof UploadHttpError && error.status === 403) {
-      return { uploaded: 0, failed: rows.length, cancelled: false, revoked: true }
+      return { uploaded: 0, failed: failed + rows.length, cancelled: false, revoked: true }
     }
-    for (const row of rows) options.queue.markFailed(row.id, 'network')
-    return { uploaded: 0, failed: rows.length, cancelled: false, revoked: false }
+    if (rows.length > 1 && error instanceof UploadHttpError && SPLIT_STATUSES.has(error.status)) {
+      const mid = Math.floor(rows.length / 2)
+      const left = await uploadChunk(rows.slice(0, mid), options, progress)
+      if (left.cancelled || left.revoked) {
+        return { ...left, failed: failed + left.failed }
+      }
+      const right = await uploadChunk(rows.slice(mid), options, progress)
+      return {
+        uploaded: left.uploaded + right.uploaded,
+        failed: failed + left.failed + right.failed,
+        cancelled: right.cancelled,
+        revoked: right.revoked,
+      }
+    }
+    const code = failureCode(error)
+    for (const row of rows) options.queue.markFailed(row.id, code)
+    return { uploaded: 0, failed: failed + rows.length, cancelled: false, revoked: false }
   }
 
-  const byId = new Map(session.items.map((item) => [item.screenshotId, item.status]))
+  const byId = new Map(session.items.map((item) => [item.screenshotId, item]))
   let uploaded = 0
-  let failed = 0
   let revoked = false
   let cursor = 0
   const workerCount = Math.min(options.concurrency ?? UPLOAD_CONCURRENCY, rows.length)
@@ -126,9 +165,17 @@ async function uploadChunk(
       cursor += 1
       const row = rows[index]
       if (!row) return
+      const outcome = byId.get(row.id)
+      if (outcome?.status === 'rejected') {
+        options.queue.markFailed(row.id, permanentCode(outcome.failureCode))
+        failed += 1
+        progress.completedFiles += 1
+        options.onProgress?.(progress)
+        continue
+      }
       options.queue.markUploading(row.id, new Date().toISOString())
       try {
-        const status = byId.get(row.id) ?? 'accepted'
+        const status = outcome?.status ?? 'accepted'
         if (status !== 'already_stored') {
           if (!row.encryptedFilePath) throw new UploadHttpError(422)
           const encrypted = await options.readFile(row.encryptedFilePath)
@@ -227,27 +274,70 @@ function toSessionItem(row: LocalShot): Record<string, unknown> {
   return {
     screenshotId: row.id,
     captureEventId: row.captureEventId,
-    displayId: row.displayId,
-    displayIndex: row.displayIndex,
-    displayName: row.displayName,
-    width: row.width,
-    height: row.height,
-    originalWidth: row.originalWidth,
-    originalHeight: row.originalHeight,
-    scaleFactor: row.scaleFactor,
+    displayId: row.displayId.slice(0, 128),
+    displayIndex: boundedInt(row.displayIndex, 32),
+    displayName: clip(row.displayName, 128),
+    width: boundedInt(row.width, 20_000),
+    height: boundedInt(row.height, 20_000),
+    originalWidth: boundedInt(row.originalWidth, 20_000),
+    originalHeight: boundedInt(row.originalHeight, 20_000),
+    scaleFactor: Math.min(8, Math.max(0.1, row.scaleFactor || 1)),
     fileSize: row.plaintextSize,
     checksum: row.checksum,
     contentType: row.contentType,
     capturedAt: row.capturedAt,
-    timezone: row.timezone,
-    workNote: row.workNote,
-    activeApp: row.activeApp,
-    activeWindow: row.activeWindow,
+    timezone: clip(row.timezone, 100) || 'UTC',
+    workNote: clip(row.workNote, 500),
+    activeApp: clip(row.activeApp, 128),
+    activeWindow: clip(row.activeWindow, 300),
     idle: row.idle,
-    activeMs: row.activeMs,
-    intervalMs: row.intervalMs,
-    encryptionVersion: row.encryptionVersion,
+    activeMs: boundedInt(row.activeMs, ACTIVITY_MS_MAX),
+    intervalMs: boundedInt(row.intervalMs, ACTIVITY_MS_MAX),
+    encryptionVersion: boundedInt(row.encryptionVersion, 10) || 1,
   }
+}
+
+async function withReadableSize(
+  row: LocalShot,
+  options: {
+    queue: ScreenshotQueue
+    decrypt: (encrypted: Buffer, screenshotId: string) => Buffer
+    readFile: (filePath: string) => Promise<Buffer>
+  },
+): Promise<LocalShot | null> {
+  if (row.plaintextSize > 0) return row
+  if (!row.encryptedFilePath) {
+    options.queue.markFailed(row.id, 'missing_file')
+    return null
+  }
+  try {
+    const encrypted = await options.readFile(row.encryptedFilePath)
+    const plaintext = options.decrypt(encrypted, row.id)
+    if (sha256Hex(plaintext) !== row.checksum || plaintext.length === 0) {
+      options.queue.markFailed(row.id, 'integrity')
+      return null
+    }
+    options.queue.setPlaintextSize(row.id, plaintext.length)
+    return { ...row, plaintextSize: plaintext.length }
+  } catch {
+    options.queue.markFailed(row.id, 'integrity')
+    return null
+  }
+}
+
+function permanentCode(code: string | undefined): string {
+  return code && PERMANENT.has(code) ? code : 'validation'
+}
+
+function clip(value: string | null, max: number): string | null {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed) return null
+  return trimmed.slice(0, max)
+}
+
+function boundedInt(value: number, max: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.min(max, Math.round(value)))
 }
 
 function failureCode(error: unknown): string {

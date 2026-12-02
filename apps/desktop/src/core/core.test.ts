@@ -377,6 +377,84 @@ describe('uploader', () => {
     queue.close()
   })
 
+  it('uploads every valid screenshot when the server rejects the batch', async () => {
+    const queue = ScreenshotQueue.open(':memory:')
+    const rows = [sampleRow(), sampleRow()]
+    for (const row of rows) queue.insert(row)
+    const calls: number[] = []
+    const uploaded = await runUpload({
+      queue,
+      transport: {
+        async createSession(items) {
+          calls.push(items.length)
+          if (items.length > 1) throw new UploadHttpError(400)
+          return {
+            items: items.map((item) => ({
+              screenshotId: String(item.screenshotId),
+              status: 'already_stored' as const,
+            })),
+          }
+        },
+        async putContent() {
+          return undefined
+        },
+        async complete() {
+          return undefined
+        },
+        async refreshAuth() {
+          return undefined
+        },
+      },
+      decrypt: (bytes) => bytes,
+      readFile: async () => Buffer.from('unused'),
+      signal: new AbortController().signal,
+      sleep: async () => undefined,
+    })
+    expect(calls).toEqual([2, 1, 1])
+    expect(uploaded.uploaded).toBe(2)
+    expect(uploaded.failed).toBe(0)
+    expect(queue.pendingSummary().count).toBe(0)
+    queue.close()
+  })
+
+  it('continues the batch when one screenshot is rejected', async () => {
+    const queue = ScreenshotQueue.open(':memory:')
+    const rows = [sampleRow(), sampleRow()]
+    for (const row of rows) queue.insert(row)
+    const uploaded = await runUpload({
+      queue,
+      transport: {
+        async createSession(items) {
+          return {
+            items: items.map((item, index) => ({
+              screenshotId: String(item.screenshotId),
+              status: index === 0 ? ('rejected' as const) : ('already_stored' as const),
+              failureCode: index === 0 ? 'validation' : undefined,
+            })),
+          }
+        },
+        async putContent() {
+          return undefined
+        },
+        async complete() {
+          return undefined
+        },
+        async refreshAuth() {
+          return undefined
+        },
+      },
+      decrypt: (bytes) => bytes,
+      readFile: async () => Buffer.from('unused'),
+      signal: new AbortController().signal,
+      sleep: async () => undefined,
+    })
+    expect(uploaded.uploaded).toBe(1)
+    expect(uploaded.failed).toBe(1)
+    expect(queue.get(rows[0].id)?.failureCode).toBe('validation')
+    expect(queue.listEligible()).toEqual([])
+    queue.close()
+  })
+
   it('ignores deleted screenshots and another account’s queue', () => {
     const queue = ScreenshotQueue.open(':memory:')
     const mine = sampleRow({ deviceId: 'daniel', plaintextSize: 20, encryptedSize: 30 })

@@ -3,14 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { hostname, platform, release, uptime } from 'node:os'
 import path from 'node:path'
-import {
-  app,
-  desktopCapturer,
-  Notification,
-  powerMonitor,
-  safeStorage,
-  screen,
-} from 'electron'
+import { app, desktopCapturer, Notification, powerMonitor, safeStorage, screen } from 'electron'
 import {
   brand,
   decryptScreenshot,
@@ -221,7 +214,9 @@ export class DesktopRuntime {
 
   async listTeams(): Promise<{ id: string; name: string; organizationName: string }[]> {
     if (!isTrustedApiUrl(this.settings.apiUrl)) {
-      throw new Error('The server address must use HTTPS, except on localhost or a private network.')
+      throw new Error(
+        'The server address must use HTTPS, except on localhost or a private network.',
+      )
     }
     const response = await this.request('/api/v1/auth/teams', { anonymous: true })
     const body = (await response.json().catch(() => null)) as {
@@ -233,7 +228,9 @@ export class DesktopRuntime {
 
   async register(name: string, email: string, password: string, teamId: string): Promise<void> {
     if (!isTrustedApiUrl(this.settings.apiUrl)) {
-      throw new Error('The server address must use HTTPS, except on localhost or a private network.')
+      throw new Error(
+        'The server address must use HTTPS, except on localhost or a private network.',
+      )
     }
     const response = await this.request('/api/v1/auth/register', {
       method: 'POST',
@@ -247,7 +244,9 @@ export class DesktopRuntime {
 
   async login(email: string, password: string): Promise<void> {
     if (!isTrustedApiUrl(this.settings.apiUrl)) {
-      throw new Error('The server address must use HTTPS, except on localhost or a private network.')
+      throw new Error(
+        'The server address must use HTTPS, except on localhost or a private network.',
+      )
     }
     const device = await this.readJson<{ deviceId: string; deviceName: string }>(this.devicePath)
     const response = await this.request('/api/v1/devices/enroll', {
@@ -376,7 +375,9 @@ export class DesktopRuntime {
 
   async updateSettings(patch: Partial<LocalSettings>): Promise<LocalSettings> {
     if (patch.apiUrl && !isTrustedApiUrl(patch.apiUrl)) {
-      throw new Error('The server address must use HTTPS, except on localhost or a private network.')
+      throw new Error(
+        'The server address must use HTTPS, except on localhost or a private network.',
+      )
     }
     this.settings = {
       ...this.settings,
@@ -522,11 +523,6 @@ export class DesktopRuntime {
 
   private async upload(automatic: boolean, concurrency = 3): Promise<boolean> {
     if (this.uploading || !this.accessToken || this.revoked) return false
-    if (!this.online) {
-      this.message = 'Offline — screenshots stay encrypted on this computer.'
-      this.publish()
-      return false
-    }
     this.uploading = true
     this.uploadFailed = false
     this.message = null
@@ -534,52 +530,69 @@ export class DesktopRuntime {
     this.publish()
     let result: { uploaded: number; failed: number; cancelled: boolean; revoked: boolean }
     try {
-      result = await runUpload({
-        queue: this.queue,
-        signal: this.uploadAbort.signal,
-        concurrency,
-        decrypt: (encrypted, id) => decryptScreenshot(encrypted, this.key(), screenshotAad(id)),
-        readFile: (file) => readFile(file),
-        onProgress: (progress) => {
-          this.uploadProgress = progress
-          this.publish()
-        },
-        transport: {
-          createSession: async (items) => {
-            const response = await this.request('/api/v1/upload-sessions', {
-              method: 'POST',
-              json: { items },
-              signal: this.uploadAbort?.signal,
-            })
-            const body = (await response.json()) as {
-              items: {
-                screenshotId: string
-                status: 'accepted' | 'already_stored' | 'awaiting_complete'
-              }[]
-            }
-            if (!response.ok) throw await httpError(response, body)
-            return body
+      const run = () =>
+        runUpload({
+          queue: this.queue,
+          signal: this.uploadAbort!.signal,
+          concurrency,
+          decrypt: (encrypted, id) => decryptScreenshot(encrypted, this.key(), screenshotAad(id)),
+          readFile: (file) => readFile(file),
+          onProgress: (progress) => {
+            this.uploadProgress = progress
+            this.publish()
           },
-          putContent: async (id, bytes, checksum, contentType, signal) => {
-            const response = await this.request(`/api/v1/screenshots/${id}/content`, {
-              method: 'PUT',
-              body: bytes,
-              headers: { 'content-type': contentType, 'x-checksum-sha256': checksum },
-              signal,
-            })
-            if (!response.ok) throw await httpError(response)
+          transport: {
+            createSession: async (items) => {
+              const response = await this.request('/api/v1/upload-sessions', {
+                method: 'POST',
+                json: { items },
+                signal: this.uploadAbort?.signal,
+              })
+              const body = (await response.json()) as {
+                items: {
+                  screenshotId: string
+                  status: 'accepted' | 'already_stored' | 'awaiting_complete' | 'rejected'
+                  failureCode?: string
+                }[]
+              }
+              if (!response.ok) throw await httpError(response, body)
+              return body
+            },
+            putContent: async (id, bytes, checksum, contentType, signal) => {
+              const response = await this.request(`/api/v1/screenshots/${id}/content`, {
+                method: 'PUT',
+                body: bytes,
+                headers: { 'content-type': contentType, 'x-checksum-sha256': checksum },
+                signal,
+              })
+              if (!response.ok) throw await httpError(response)
+            },
+            complete: async (id, checksum, signal) => {
+              const response = await this.request(`/api/v1/screenshots/${id}/complete`, {
+                method: 'POST',
+                json: { checksum },
+                signal,
+              })
+              if (!response.ok) throw await httpError(response)
+            },
+            refreshAuth: () => this.refreshSession(),
           },
-          complete: async (id, checksum, signal) => {
-            const response = await this.request(`/api/v1/screenshots/${id}/complete`, {
-              method: 'POST',
-              json: { checksum },
-              signal,
-            })
-            if (!response.ok) throw await httpError(response)
-          },
-          refreshAuth: () => this.refreshSession(),
-        },
-      })
+        })
+      result = await run()
+      if (
+        result.failed > 0 &&
+        !result.cancelled &&
+        !result.revoked &&
+        !this.uploadAbort?.signal.aborted
+      ) {
+        const again = await run()
+        result = {
+          uploaded: result.uploaded + again.uploaded,
+          failed: again.failed,
+          cancelled: again.cancelled,
+          revoked: again.revoked,
+        }
+      }
     } catch (error) {
       this.uploading = false
       this.uploadProgress = null
@@ -630,7 +643,8 @@ export class DesktopRuntime {
     try {
       await this.start()
     } catch (error) {
-      this.message = error instanceof Error ? error.message : 'Screenshot monitoring could not start.'
+      this.message =
+        error instanceof Error ? error.message : 'Screenshot monitoring could not start.'
     }
   }
 
@@ -802,9 +816,34 @@ export class DesktopRuntime {
         ...displays.map((display) => Math.round(display.size.height * display.scaleFactor)),
       ),
     )
+    let captured = await this.captureSources(displays, primaryId, width, height)
+    if (captured.length < displays.length) {
+      const retryWidth = Math.min(1920, width)
+      const retryHeight = Math.min(1080, height)
+      if (retryWidth < width || retryHeight < height) {
+        const retried = await this.captureSources(displays, primaryId, retryWidth, retryHeight)
+        if (retried.length > captured.length) captured = retried
+      }
+    }
+    if (captured.length === 0) {
+      throw new Error(
+        this.locked
+          ? 'The screen could not be captured while it was locked or signing out.'
+          : 'No displays could be captured. Check screen recording permission.',
+      )
+    }
+    return captured
+  }
+
+  private async captureSources(
+    displays: ReturnType<typeof screen.getAllDisplays>,
+    primaryId: number,
+    width: number,
+    height: number,
+  ) {
     const request = {
       types: ['screen'] as ('screen' | 'window')[],
-      thumbnailSize: { width, height },
+      thumbnailSize: { width: Math.max(1, width), height: Math.max(1, height) },
       fetchWindowIcons: false,
     }
     let sources = await desktopCapturer.getSources(request)
@@ -842,13 +881,6 @@ export class DesktopRuntime {
           height: display.workArea.height,
         },
       })
-    }
-    if (captured.length === 0) {
-      throw new Error(
-        this.locked
-          ? 'The screen could not be captured while it was locked or signing out.'
-          : 'No displays could be captured. Check screen recording permission.',
-      )
     }
     return captured
   }
@@ -977,7 +1009,8 @@ export class DesktopRuntime {
       void this.watchReceive()
     })
     socket.addEventListener('close', () => {
-      if (this.socket === socket) this.socket = null
+      if (this.socket !== socket) return
+      this.socket = null
       this.online = false
       this.publish()
       if (!this.socketStop && this.accessToken && !this.revoked) {
@@ -1172,23 +1205,23 @@ export class DesktopRuntime {
     } else if (init.body) {
       body = new Uint8Array(init.body)
     }
-    const response = await fetch(new URL(pathname, this.settings.apiUrl), {
-      method: init.method ?? 'GET',
-      headers,
-      body,
-      signal: requestSignal(init.signal),
-    })
-    if (response.status === 401 && !init.anonymous && this.accessToken && !this.refreshInflight) {
-      await this.refreshSession()
-      if (this.accessToken) headers.authorization = `Bearer ${this.accessToken}`
-      return fetch(new URL(pathname, this.settings.apiUrl), {
+    const send = () =>
+      fetch(new URL(pathname, this.settings.apiUrl), {
         method: init.method ?? 'GET',
         headers,
         body,
         signal: requestSignal(init.signal),
       })
+    const response = await send()
+    if (response.status !== 401 || init.anonymous || !this.accessToken) return response
+    try {
+      await this.refreshSession()
+    } catch {
+      return response
     }
-    return response
+    if (!this.accessToken) return response
+    headers.authorization = `Bearer ${this.accessToken}`
+    return send()
   }
 
   private key(): Buffer {

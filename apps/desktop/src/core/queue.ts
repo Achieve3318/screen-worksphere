@@ -199,7 +199,7 @@ export class ScreenshotQueue {
     return this.db
       .prepare(
         `SELECT * FROM screenshots
-         WHERE status = 'PENDING' OR (status = 'FAILED' AND IFNULL(failure_code, '') NOT IN ('integrity', 'too_large', 'missing_file', 'conflict'))
+         WHERE status = 'PENDING' OR (status = 'FAILED' AND IFNULL(failure_code, '') NOT IN ('integrity', 'too_large', 'missing_file', 'conflict', 'validation'))
          ORDER BY captured_at ASC`,
       )
       .all()
@@ -220,7 +220,7 @@ export class ScreenshotQueue {
         `SELECT COUNT(*) AS count, COALESCE(SUM(CASE WHEN plaintext_size > 0 THEN plaintext_size ELSE encrypted_size END), 0) AS bytes
          FROM screenshots
          WHERE status IN ('PENDING', 'UPLOADING')
-            OR (status = 'FAILED' AND IFNULL(failure_code, '') NOT IN ('integrity', 'too_large', 'missing_file', 'conflict'))`,
+            OR (status = 'FAILED' AND IFNULL(failure_code, '') NOT IN ('integrity', 'too_large', 'missing_file', 'conflict', 'validation'))`,
       )
       .get() as { count: number; bytes: number }
     return { count: Number(row.count), bytes: Number(row.bytes) }
@@ -268,6 +268,10 @@ export class ScreenshotQueue {
       .run(id)
   }
 
+  setPlaintextSize(id: string, bytes: number): void {
+    this.db.prepare(`UPDATE screenshots SET plaintext_size = ? WHERE id = ?`).run(bytes, id)
+  }
+
   markFailed(id: string, code: string): void {
     this.db
       .prepare(
@@ -285,7 +289,7 @@ export class ScreenshotQueue {
     const result = this.db
       .prepare(
         `UPDATE screenshots SET status = 'PENDING', failure_code = NULL
-         WHERE status = 'FAILED' AND IFNULL(failure_code, '') NOT IN ('integrity', 'too_large', 'missing_file', 'conflict')`,
+         WHERE status = 'FAILED' AND IFNULL(failure_code, '') NOT IN ('integrity', 'too_large', 'missing_file', 'conflict', 'validation')`,
       )
       .run()
     return Number(result.changes)

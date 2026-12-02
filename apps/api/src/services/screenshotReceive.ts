@@ -10,7 +10,7 @@ import type { RealtimeHub, ReceiveStatusItem } from '../realtime.js'
 type RequestMeta = { ipAddress: string | null; userAgent: string | null }
 
 const PENDING_TIMEOUT_MS = 12_000
-const UPLOAD_STALL_MS = 45_000
+const UPLOAD_STALL_MS = 10 * 60_000
 
 export async function requestScreenshotReceive(
   db: Db,
@@ -212,6 +212,18 @@ export async function publishReceiveStatusForUser(
     responses,
   })
   realtime.notifyReceiveWatchers(organizationId, { type: 'receive.status.one', item })
+  if (item.phase === 'complete') scheduleReceiveSettle(db, organizationId, userId, realtime)
+}
+
+function scheduleReceiveSettle(
+  db: Db,
+  organizationId: string,
+  userId: string,
+  realtime?: RealtimeHub,
+) {
+  setTimeout(() => {
+    void publishReceiveStatusForUser(db, organizationId, userId, realtime).catch(() => undefined)
+  }, 20_000).unref()
 }
 
 const UPLOAD_START_GRACE_MS = 10_000
@@ -306,29 +318,31 @@ async function receiveProgress(
     (earliest, item) => (item.createdAt < earliest ? item.createdAt : earliest),
     accepted[0].createdAt,
   )
-  const first = await db.Screenshot.findOne({
-    organizationId,
-    userId: request.userId,
-    createdAt: { $gte: acceptedAt },
-  })
-    .sort({ createdAt: 1 })
-    .select('createdAt')
-    .lean()
-  const lte = new Date((first?.createdAt ?? acceptedAt).getTime() + 60_000)
   const where = {
     organizationId,
     userId: request.userId,
-    createdAt: { $gte: acceptedAt, $lte: lte },
+    createdAt: { $gte: new Date(acceptedAt) },
   }
-  const [total, uploaded, waiting] = await Promise.all([
+  const [total, uploaded, waiting, newestCreated, newestUploaded] = await Promise.all([
     db.Screenshot.countDocuments(where),
     db.Screenshot.countDocuments({ ...where, status: 'STORED' }),
     db.Screenshot.countDocuments({ ...where, status: 'AWAITING_UPLOAD' }),
+    db.Screenshot.findOne(where).sort({ createdAt: -1 }).select('createdAt').lean(),
+    db.Screenshot.findOne({ ...where, uploadedAt: { $ne: null } })
+      .sort({ uploadedAt: -1 })
+      .select('uploadedAt')
+      .lean(),
   ])
-  const ageMs = Date.now() - acceptedAt.getTime()
+  const lastActivity = Math.max(
+    new Date(acceptedAt).getTime(),
+    newestCreated ? new Date(newestCreated.createdAt).getTime() : 0,
+    newestUploaded?.uploadedAt ? new Date(newestUploaded.uploadedAt).getTime() : 0,
+  )
+  const quietMs = Date.now() - lastActivity
+  const ageMs = Date.now() - new Date(acceptedAt).getTime()
   const starting = total === 0 && ageMs < UPLOAD_START_GRACE_MS
   if (waiting > 0 || starting) {
-    if (!starting && ageMs >= UPLOAD_STALL_MS) {
+    if (!starting && waiting > 0 && quietMs >= UPLOAD_STALL_MS) {
       await closeReceiveRequest(db, request.id)
       return {
         userId: request.userId,
@@ -346,6 +360,7 @@ async function receiveProgress(
       total,
     }
   }
+  if (total === 0 || quietMs >= 20_000) await closeReceiveRequest(db, request.id)
   return {
     userId: request.userId,
     requestId: request.id,

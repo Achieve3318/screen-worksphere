@@ -9,7 +9,6 @@ import {
 } from '../activitySummary.js'
 import { errorCodes, type ScreenshotItemInput } from '@screenvault/types'
 import type { Db } from '../db.js'
-import { withId } from '../models/index.js'
 import { writeAudit } from '../auditLog.js'
 import type { AuthContext } from '../context.js'
 import { ApiError, notFound } from '../errors.js'
@@ -51,81 +50,152 @@ export async function createUploadSession(
   })
   const results: {
     screenshotId: string
-    status: 'accepted' | 'already_stored' | 'awaiting_complete'
+    status: 'accepted' | 'already_stored' | 'awaiting_complete' | 'rejected'
+    failureCode?: 'validation' | 'conflict' | 'too_large'
   }[] = []
   for (const item of items) {
-    const capturedAt = new Date(item.capturedAt)
-    const windowError = captureWindowError(capturedAt)
-    if (windowError) throw new ApiError(400, errorCodes.VALIDATION_ERROR, windowError)
-    const existing = await db.Screenshot.findById(item.screenshotId).lean()
-    if (existing) {
-      if (existing.organizationId !== auth.organizationId || existing.deviceId !== deviceId)
-        throw notFound()
-      if (existing.checksum !== item.checksum) {
-        throw new ApiError(
-          409,
-          errorCodes.CONFLICT,
-          'Screenshot id already exists with a different checksum.',
-        )
+    try {
+      results.push(await acceptUploadItem(db, auth, deviceId, item))
+    } catch (error) {
+      const duplicate = await duplicateUploadItem(db, auth, deviceId, item, error)
+      if (duplicate) {
+        results.push(duplicate)
+        continue
       }
-      results.push({
-        screenshotId: item.screenshotId,
-        status: existing.status === 'STORED' ? 'already_stored' : 'awaiting_complete',
-      })
-      continue
+      if (
+        error instanceof ApiError &&
+        error.statusCode >= 400 &&
+        error.statusCode < 500 &&
+        error.statusCode !== 401 &&
+        error.statusCode !== 403
+      ) {
+        results.push({
+          screenshotId: item.screenshotId,
+          status: 'rejected',
+          failureCode:
+            error.statusCode === 413
+              ? 'too_large'
+              : error.statusCode === 409
+                ? 'conflict'
+                : 'validation',
+        })
+        continue
+      }
+      throw error
     }
-    const event = await db.CaptureEvent.findById(item.captureEventId).lean()
-    if (event && (event.organizationId !== auth.organizationId || event.deviceId !== deviceId)) {
-      throw new ApiError(409, errorCodes.CONFLICT, 'Capture event id is already used.')
+  }
+  return { sessionId: session._id, expiresAt: session.expiresAt, items: results }
+}
+
+async function acceptUploadItem(
+  db: Db,
+  auth: AuthContext,
+  deviceId: string,
+  item: ScreenshotItemInput,
+): Promise<{
+  screenshotId: string
+  status: 'accepted' | 'already_stored' | 'awaiting_complete'
+}> {
+  const capturedAt = new Date(item.capturedAt)
+  const windowError = captureWindowError(capturedAt)
+  if (windowError) throw new ApiError(400, errorCodes.VALIDATION_ERROR, windowError)
+  const existing = await db.Screenshot.findById(item.screenshotId).lean()
+  if (existing) {
+    if (existing.organizationId !== auth.organizationId || existing.deviceId !== deviceId)
+      throw notFound()
+    if (existing.checksum !== item.checksum) {
+      throw new ApiError(
+        409,
+        errorCodes.CONFLICT,
+        'Screenshot id already exists with a different checksum.',
+      )
     }
-    if (event && (blankToNull(item.activeWindow) || blankToNull(item.activeApp))) {
-      await db.CaptureEvent.findByIdAndUpdate(event._id, {
-        $set: {
-          activeApp: event.activeApp ?? blankToNull(item.activeApp),
-          activeWindow: event.activeWindow ?? blankToNull(item.activeWindow),
-        },
-      })
+    return {
+      screenshotId: item.screenshotId,
+      status: existing.status === 'STORED' ? 'already_stored' : 'awaiting_complete',
     }
-    if (!event) {
-      await db.CaptureEvent.create({
-        _id: item.captureEventId,
-        organizationId: auth.organizationId,
-        userId: auth.userId,
-        deviceId,
-        capturedAt,
-        timezone: item.timezone,
-        workNote: item.workNote,
-        activeApp: blankToNull(item.activeApp),
-        activeWindow: blankToNull(item.activeWindow),
-        idle: item.idle,
-        activeMs: item.activeMs ?? null,
-        intervalMs: item.intervalMs ?? null,
-      })
-    }
-    await db.Screenshot.create({
-      _id: item.screenshotId,
+  }
+  const event = await db.CaptureEvent.findById(item.captureEventId).lean()
+  if (event && (event.organizationId !== auth.organizationId || event.deviceId !== deviceId)) {
+    throw new ApiError(409, errorCodes.CONFLICT, 'Capture event id is already used.')
+  }
+  if (event && (blankToNull(item.activeWindow) || blankToNull(item.activeApp))) {
+    await db.CaptureEvent.findByIdAndUpdate(event._id, {
+      $set: {
+        activeApp: event.activeApp ?? blankToNull(item.activeApp),
+        activeWindow: event.activeWindow ?? blankToNull(item.activeWindow),
+      },
+    })
+  }
+  if (!event) {
+    await db.CaptureEvent.create({
+      _id: item.captureEventId,
       organizationId: auth.organizationId,
       userId: auth.userId,
       deviceId,
-      captureEventId: item.captureEventId,
-      displayId: item.displayId,
-      displayIndex: item.displayIndex,
-      displayName: item.displayName,
-      width: item.width,
-      height: item.height,
-      originalWidth: item.originalWidth,
-      originalHeight: item.originalHeight,
-      scaleFactor: item.scaleFactor,
-      fileSize: item.fileSize,
-      checksum: item.checksum,
-      contentType: item.contentType,
-      encryptionVersion: item.encryptionVersion,
       capturedAt,
-      status: 'AWAITING_UPLOAD',
+      timezone: item.timezone,
+      workNote: item.workNote,
+      activeApp: blankToNull(item.activeApp),
+      activeWindow: blankToNull(item.activeWindow),
+      idle: item.idle,
+      activeMs: item.activeMs ?? null,
+      intervalMs: item.intervalMs ?? null,
     })
-    results.push({ screenshotId: item.screenshotId, status: 'accepted' })
   }
-  return { sessionId: session._id, expiresAt: session.expiresAt, items: results }
+  await db.Screenshot.create({
+    _id: item.screenshotId,
+    organizationId: auth.organizationId,
+    userId: auth.userId,
+    deviceId,
+    captureEventId: item.captureEventId,
+    displayId: item.displayId,
+    displayIndex: item.displayIndex,
+    displayName: item.displayName,
+    width: item.width,
+    height: item.height,
+    originalWidth: item.originalWidth,
+    originalHeight: item.originalHeight,
+    scaleFactor: item.scaleFactor,
+    fileSize: item.fileSize,
+    checksum: item.checksum,
+    contentType: item.contentType,
+    encryptionVersion: item.encryptionVersion,
+    capturedAt,
+    status: 'AWAITING_UPLOAD',
+  })
+  return { screenshotId: item.screenshotId, status: 'accepted' }
+}
+
+async function duplicateUploadItem(
+  db: Db,
+  auth: AuthContext,
+  deviceId: string,
+  item: ScreenshotItemInput,
+  error: unknown,
+): Promise<{
+  screenshotId: string
+  status: 'already_stored' | 'awaiting_complete' | 'rejected'
+  failureCode?: 'conflict'
+} | null> {
+  if (!isDuplicateKey(error)) return null
+  const existing = await db.Screenshot.findById(item.screenshotId).lean()
+  if (
+    existing &&
+    existing.organizationId === auth.organizationId &&
+    existing.deviceId === deviceId &&
+    existing.checksum === item.checksum
+  ) {
+    return {
+      screenshotId: item.screenshotId,
+      status: existing.status === 'STORED' ? 'already_stored' : 'awaiting_complete',
+    }
+  }
+  return { screenshotId: item.screenshotId, status: 'rejected', failureCode: 'conflict' }
+}
+
+function isDuplicateKey(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 11000
 }
 
 export async function putScreenshotContent(
@@ -373,12 +443,11 @@ export async function listCaptureEvents(
       activeMs: event.activeMs ?? null,
       intervalMs: event.intervalMs ?? null,
       user: userById.get(event.userId) ?? { id: event.userId, name: '' },
-      device:
-        deviceById.get(event.deviceId) ?? {
-          id: event.deviceId,
-          name: '',
-          platform: 'UNKNOWN',
-        },
+      device: deviceById.get(event.deviceId) ?? {
+        id: event.deviceId,
+        name: '',
+        platform: 'UNKNOWN',
+      },
       screenshots: (shotsByEvent.get(event._id) ?? []).map((shot) => ({
         id: shot._id,
         displayId: shot.displayId,
@@ -395,7 +464,8 @@ export async function listCaptureEvents(
         thumbnailPath: `/api/v1/screenshots/${shot._id}/content?variant=thumbnail`,
       })),
     })),
-    nextCursor: events.length > query.limit && last ? encodeCursor(last.capturedAt, last._id) : null,
+    nextCursor:
+      events.length > query.limit && last ? encodeCursor(last.capturedAt, last._id) : null,
   }
 }
 
@@ -441,10 +511,12 @@ export async function captureActivity(
   if (userIds) sessionFilter.userId = { $in: userIds }
   if (query.deviceId) sessionFilter.deviceId = query.deviceId
   const [events, sessions] = await Promise.all([
-    db.CaptureEvent.find(eventFilter).select('capturedAt idle').sort({ capturedAt: 1 }).limit(50_000).lean(),
-    db.MonitoringSession.find(sessionFilter)
-      .select('startedAt trackedMs idleMs')
+    db.CaptureEvent.find(eventFilter)
+      .select('capturedAt idle')
+      .sort({ capturedAt: 1 })
+      .limit(50_000)
       .lean(),
+    db.MonitoringSession.find(sessionFilter).select('startedAt trackedMs idleMs').lean(),
   ])
   return {
     days: applyMonitoringSessions(
@@ -603,7 +675,9 @@ export async function dashboardSummary(db: Db, auth: AuthContext, timeZone = 'UT
     db.User.countDocuments({
       ...userVisibility,
       disabledAt: null,
-      ...(activeDeviceUserIds.length ? { _id: { $in: activeDeviceUserIds } } : { _id: { $in: [] as string[] } }),
+      ...(activeDeviceUserIds.length
+        ? { _id: { $in: activeDeviceUserIds } }
+        : { _id: { $in: [] as string[] } }),
     }),
     db.Device.countDocuments(deviceWhere),
     db.Screenshot.countDocuments({
@@ -640,7 +714,9 @@ export async function dashboardSummary(db: Db, auth: AuthContext, timeZone = 'UT
   const eventScope: Record<string, unknown> = {
     organizationId: auth.organizationId,
     capturedAt: { $gte: from, $lt: to },
-    ...(storedEventIds.length ? { _id: { $in: storedEventIds } } : { _id: { $in: [] as string[] } }),
+    ...(storedEventIds.length
+      ? { _id: { $in: storedEventIds } }
+      : { _id: { $in: [] as string[] } }),
   }
   if (auth.visibleUserIds) eventScope.userId = { $in: auth.visibleUserIds }
   const todayFrom = zonedDateTime(todayKey, zone)
@@ -711,9 +787,7 @@ export async function dashboardSummary(db: Db, auth: AuthContext, timeZone = 'UT
       }
     }),
     hours,
-    apps: appRows
-      .sort((left, right) => right.count - left.count)
-      .slice(0, 5),
+    apps: appRows.sort((left, right) => right.count - left.count).slice(0, 5),
   }
 }
 
@@ -726,7 +800,9 @@ export async function dashboardBreakdown(
   const zone = safeTimeZone(timeZone)
   const todayKey = localDateKey(new Date(), zone)
   const span = period === '30d' ? 30 : period === '7d' ? 7 : 1
-  const dateKeys = Array.from({ length: span }, (_, index) => shiftDateKey(todayKey, index - (span - 1)))
+  const dateKeys = Array.from({ length: span }, (_, index) =>
+    shiftDateKey(todayKey, index - (span - 1)),
+  )
   const from = zonedDateTime(dateKeys[0] ?? todayKey, zone)
   const to = zonedDateTime(shiftDateKey(todayKey, 1), zone)
   const userFilter = auth.visibleUserIds ? { _id: { $in: auth.visibleUserIds } } : {}
@@ -762,7 +838,9 @@ export async function dashboardBreakdown(
   ])
   const userIds = peopleRaw.map((person) => person._id)
   const memberships = userIds.length
-    ? await db.TeamMember.find({ userId: { $in: userIds } }).select('userId teamId').lean()
+    ? await db.TeamMember.find({ userId: { $in: userIds } })
+        .select('userId teamId')
+        .lean()
     : []
   const teamIdsByUser = new Map<string, string[]>()
   for (const member of memberships) {
@@ -790,9 +868,11 @@ export async function dashboardBreakdown(
     period === 'today'
       ? Array.from({ length: 24 }, (_, hour) => hourLabel(hour))
       : dateKeys.map((date) =>
-          new Intl.DateTimeFormat('en-US', { timeZone: zone, month: 'short', day: 'numeric' }).format(
-            zonedDateTime(date, zone),
-          ),
+          new Intl.DateTimeFormat('en-US', {
+            timeZone: zone,
+            month: 'short',
+            day: 'numeric',
+          }).format(zonedDateTime(date, zone)),
         )
   const byUser = new Map(
     people.map((person) => [
@@ -861,7 +941,9 @@ export async function dashboardBreakdown(
       })
     }
   }
-  teamTotals.sort((left, right) => right.activeMs - left.activeMs || left.name.localeCompare(right.name))
+  teamTotals.sort(
+    (left, right) => right.activeMs - left.activeMs || left.name.localeCompare(right.name),
+  )
   return { labels, users, teams: teamTotals }
 }
 
@@ -900,11 +982,7 @@ function userVisibilityWhere(auth: AuthContext): {
   return { organizationId: auth.organizationId, _id: { $in: auth.visibleUserIds } }
 }
 
-export async function runRetention(
-  db: Db,
-  storage: ScreenshotStorage,
-  now = new Date(),
-) {
+export async function runRetention(db: Db, storage: ScreenshotStorage, now = new Date()) {
   const policies = await db.ScreenshotPolicy.find({
     serverRetentionDays: { $ne: null },
   }).lean()
