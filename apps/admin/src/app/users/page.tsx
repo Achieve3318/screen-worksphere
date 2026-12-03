@@ -5,6 +5,7 @@ import { ListPagination, pageOf, useListPage } from '../../components/ListPagina
 import { PageFrame, Panel } from '../../components/PageFrame'
 import { ReceiveControl, type ReceivePhase } from '../../components/ReceiveControl'
 import { api, type SessionUser } from '../../lib/api'
+import { notifyStorageChanged } from '../../lib/storageUsage'
 import { connectRealtime } from '../../lib/realtime'
 
 type UserRow = {
@@ -15,6 +16,7 @@ type UserRow = {
   disabledAt: string | null
   deviceCount: number
   teams: { id: string; name: string }[]
+  lastUploadedAt: string | null
 }
 
 type Team = { id: string; name: string }
@@ -35,12 +37,31 @@ export default function UsersPage() {
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
   const [resettingId, setResettingId] = useState<string | null>(null)
   const [nextPassword, setNextPassword] = useState('')
+  const [financePasswordSet, setFinancePasswordSet] = useState<boolean | null>(null)
+  const [financeDraftId, setFinanceDraftId] = useState<string | null>(null)
+  const [financePassword, setFinancePassword] = useState('')
+  const [financeCurrent, setFinanceCurrent] = useState('')
   const [viewerRole, setViewerRole] = useState<SessionUser['role'] | null>(null)
   const [receivingId, setReceivingId] = useState<string | null>(null)
   const [receives, setReceives] = useState<
     Record<string, { phase: ReceivePhase; uploaded: number; total: number }>
   >({})
   const canReceive = viewerRole === 'OWNER' || viewerRole === 'ADMIN'
+
+  useEffect(() => {
+    if (!canReceive) return
+    let cancelled = false
+    void api<{ configured: boolean }>(`/api/v1/finance/password?fresh=${Date.now()}`, { cache: 'no-store' })
+      .then((body) => {
+        if (!cancelled) setFinancePasswordSet(body.configured === true)
+      })
+      .catch(() => {
+        if (!cancelled) setFinancePasswordSet(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [canReceive])
 
   function refreshReceives() {
     void api<{
@@ -272,12 +293,105 @@ export default function UsersPage() {
                 </td>
                 <td className="px-4 py-3">
                   <div className="flex items-end justify-end gap-2">
+                    {canReceive && user.role === 'OWNER' && financePasswordSet !== null ? (
+                      financeDraftId === user.id ? (
+                        <form
+                          className="flex items-center gap-2"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            if (financePasswordSet && !financeCurrent.trim()) return
+                            if (!financePassword.trim()) return
+                            if (
+                              financePassword.length < 10 ||
+                              !/[A-Za-z]/.test(financePassword) ||
+                              !/[0-9]/.test(financePassword)
+                            ) {
+                              setError(
+                                'Password must be at least 10 characters and include a letter and a number.',
+                              )
+                              return
+                            }
+                            setError(null)
+                            void api('/api/v1/finance/password', {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                password: financePassword,
+                                currentPassword: financePasswordSet ? financeCurrent : undefined,
+                              }),
+                            })
+                              .then(() => {
+                                setFinancePasswordSet(true)
+                                setFinanceDraftId(null)
+                                setFinancePassword('')
+                                setFinanceCurrent('')
+                              })
+                              .catch((caught: Error) => setError(caught.message))
+                          }}
+                        >
+                          {financePasswordSet ? (
+                            <input
+                              className="w-40 rounded-lg border border-[#e6ece8] bg-[#f7faf8] px-2 py-1"
+                              type="password"
+                              placeholder="Current password"
+                              autoComplete="current-password"
+                              value={financeCurrent}
+                              onChange={(event) => setFinanceCurrent(event.target.value)}
+                              aria-label="Current Finance password"
+                            />
+                          ) : null}
+                          <input
+                            className="w-40 rounded-lg border border-[#e6ece8] bg-[#f7faf8] px-2 py-1"
+                            type="password"
+                            placeholder={financePasswordSet ? 'New password' : 'Finance password'}
+                            autoComplete="new-password"
+                            value={financePassword}
+                            onChange={(event) => setFinancePassword(event.target.value)}
+                            aria-label={financePasswordSet ? 'New Finance password' : 'Finance password'}
+                          />
+                          <button
+                            type="submit"
+                            className="rounded-xl bg-[#1f8a5b] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-45"
+                            disabled={
+                              !financePassword.trim() || (financePasswordSet && !financeCurrent.trim())
+                            }
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded-xl border border-[#e6ece8] bg-white px-3 py-1.5 text-xs"
+                            onClick={() => {
+                              setFinanceDraftId(null)
+                              setFinancePassword('')
+                              setFinanceCurrent('')
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rounded-xl border border-[#1f8a5b] bg-white px-3 py-1.5 text-xs font-semibold text-[#1f8a5b]"
+                          onClick={() => {
+                            setFinanceDraftId(user.id)
+                            setFinancePassword('')
+                            setFinanceCurrent('')
+                            setResettingId(null)
+                            setPendingDelete(null)
+                          }}
+                        >
+                          {financePasswordSet ? 'Change password' : 'Set password'}
+                        </button>
+                      )
+                    ) : null}
                     {canReceive && user.role !== 'OWNER' ? (
                       <ReceiveControl
                         phase={receives[user.id]?.phase ?? null}
                         uploaded={receives[user.id]?.uploaded ?? 0}
                         total={receives[user.id]?.total ?? 0}
                         busy={receivingId === user.id}
+                        updatedAt={user.lastUploadedAt}
                         onReceive={() => receiveScreenshots(user)}
                       />
                     ) : null}
@@ -343,6 +457,9 @@ export default function UsersPage() {
                             setResettingId(user.id)
                             setNextPassword('')
                             setPendingDelete(null)
+                            setFinanceDraftId(null)
+                            setFinancePassword('')
+                            setFinanceCurrent('')
                           }}
                         >
                           Reset password
@@ -358,7 +475,10 @@ export default function UsersPage() {
                           setError(null)
                           setPendingDelete(null)
                           void api(`/api/v1/users/${user.id}`, { method: 'DELETE' })
-                            .then(load)
+                            .then(() => {
+                              notifyStorageChanged()
+                              return load()
+                            })
                             .catch((caught: Error) => setError(caught.message))
                         }}
                       >

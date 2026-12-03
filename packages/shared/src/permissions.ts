@@ -13,6 +13,7 @@ export const actions = [
   'policy:read',
   'policy:write',
   'audit:read',
+  'finance:manage',
   'desktop:use',
 ] as const
 
@@ -31,6 +32,7 @@ const grants: Record<OrgRole, readonly Action[]> = {
     'policy:read',
     'policy:write',
     'audit:read',
+    'finance:manage',
     'desktop:use',
   ],
   MANAGER: ['users:read', 'devices:read', 'screenshots:read', 'policy:read', 'desktop:use'],

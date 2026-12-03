@@ -39,6 +39,7 @@ function publicUser(
   },
   teams: { id: string; name: string }[],
   deviceCount: number,
+  lastUploadedAt: Date | null,
 ) {
   return {
     id: user.id,
@@ -50,6 +51,7 @@ function publicUser(
     organizationId: user.organizationId,
     teams,
     deviceCount,
+    lastUploadedAt,
   }
 }
 
@@ -78,6 +80,17 @@ async function enrichUsersPublic(
     { $group: { _id: '$userId', count: { $sum: 1 } } },
   ])
   const deviceCountByUser = new Map(deviceAgg.map((row) => [row._id, row.count]))
+  const uploadAgg = await db.Screenshot.aggregate<{ _id: string; uploadedAt: Date }>([
+    {
+      $match: {
+        userId: { $in: userIds },
+        status: 'STORED',
+        uploadedAt: { $type: 'date' },
+      },
+    },
+    { $group: { _id: '$userId', uploadedAt: { $max: '$uploadedAt' } } },
+  ])
+  const lastUploadByUser = new Map(uploadAgg.map((row) => [row._id, row.uploadedAt]))
   const teamsByUser = new Map<string, { id: string; name: string }[]>()
   for (const member of memberships) {
     const team = teamById.get(member.teamId)
@@ -99,6 +112,7 @@ async function enrichUsersPublic(
       },
       teamsByUser.get(user._id) ?? [],
       deviceCountByUser.get(user._id) ?? 0,
+      lastUploadByUser.get(user._id) ?? null,
     ),
   )
 }

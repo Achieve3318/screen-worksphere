@@ -6,6 +6,7 @@ export function ReceiveControl({
   total,
   busy,
   onReceive,
+  updatedAt = null,
   align = 'end',
 }: {
   phase: ReceivePhase | null
@@ -13,6 +14,7 @@ export function ReceiveControl({
   total: number
   busy: boolean
   onReceive: () => void
+  updatedAt?: string | null
   align?: 'start' | 'end'
 }) {
   const percent = total > 0 ? Math.min(100, Math.round((uploaded / total) * 100)) : 35
@@ -57,6 +59,16 @@ export function ReceiveControl({
       >
         {busy ? 'Sending…' : 'Receive screenshots'}
       </button>
+      {updatedAt ? (
+        <p className="text-[11px] text-[var(--sv-muted)]">{formatUpdatedAt(updatedAt)}</p>
+      ) : null}
     </div>
   )
+}
+
+function formatUpdatedAt(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `Updated at ${date.getFullYear()}.${pad(date.getMonth() + 1)}.${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }

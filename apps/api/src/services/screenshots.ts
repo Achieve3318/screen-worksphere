@@ -3,9 +3,11 @@ import {
   applyMonitoringSessions,
   localDateKey,
   sessionShareByBucket,
+  screenshotDeleteWindow,
   shiftDateKey,
   summarizeCaptureActivity,
   zonedDateTime,
+  type DayActivity,
 } from '../activitySummary.js'
 import { errorCodes, type ScreenshotItemInput } from '@screenvault/types'
 import type { Db } from '../db.js'
@@ -496,11 +498,9 @@ export async function captureActivity(
   }
   if (userIds) shotScope.userId = { $in: userIds }
   if (query.deviceId) shotScope.deviceId = query.deviceId
-  const eventIds = await db.Screenshot.distinct('captureEventId', shotScope)
   const eventFilter: Record<string, unknown> = {
     organizationId: auth.organizationId,
     capturedAt: { $gte: from, $lte: to },
-    ...(eventIds.length ? { _id: { $in: eventIds } } : { _id: { $in: [] as string[] } }),
   }
   if (userIds) eventFilter.userId = { $in: userIds }
   if (query.deviceId) eventFilter.deviceId = query.deviceId
@@ -510,21 +510,81 @@ export async function captureActivity(
   }
   if (userIds) sessionFilter.userId = { $in: userIds }
   if (query.deviceId) sessionFilter.deviceId = query.deviceId
-  const [events, sessions] = await Promise.all([
-    db.CaptureEvent.find(eventFilter)
-      .select('capturedAt idle')
-      .sort({ capturedAt: 1 })
-      .limit(50_000)
-      .lean(),
+  const [events, sessions, shots] = await Promise.all([
+    findActivityEvents(db, eventFilter, shotScope),
     db.MonitoringSession.find(sessionFilter).select('startedAt trackedMs idleMs').lean(),
+    db.Screenshot.find(shotScope).select('capturedAt').limit(50_000).lean(),
   ])
   return {
-    days: applyMonitoringSessions(
-      summarizeCaptureActivity(events, query.timeZone),
-      sessions,
+    days: applyScreenshotCounts(
+      applyMonitoringSessions(
+        summarizeCaptureActivity(events, query.timeZone),
+        sessions,
+        query.timeZone,
+      ),
+      shots,
       query.timeZone,
     ),
   }
+}
+
+export async function deleteScreenshotsInRange(
+  db: Db,
+  storage: ScreenshotStorage,
+  auth: AuthContext,
+  input: { userId: string; date: string; timeZone: string; hour?: number | null },
+  meta: RequestMeta,
+) {
+  const { from, to } = screenshotDeleteWindow(input.date, input.timeZone, input.hour)
+  const span = to.getTime() - from.getTime()
+  if (Number.isNaN(span) || span < 0 || span > 48 * 60 * 60 * 1000) {
+    throw new ApiError(400, errorCodes.VALIDATION_ERROR, 'Choose a single day to delete.')
+  }
+  const userIds = await scopedUserIds(db, auth, { userId: input.userId })
+  if (userIds === 'none') throw notFound()
+  const matched = await db.Screenshot.find({
+    organizationId: auth.organizationId,
+    userId: input.userId,
+    capturedAt: { $gte: from, $lte: to },
+  })
+    .select('storageKey thumbnailStorageKey captureEventId capturedAt')
+    .lean()
+  const shots = matched.filter((shot) => {
+    if (localDateKey(shot.capturedAt, input.timeZone) !== input.date) return false
+    if (input.hour == null) return true
+    return localHourInZone(shot.capturedAt, input.timeZone) === input.hour
+  })
+  for (const shot of shots) {
+    if (shot.storageKey) await storage.delete(shot.storageKey).catch(() => undefined)
+    if (shot.thumbnailStorageKey)
+      await storage.delete(shot.thumbnailStorageKey).catch(() => undefined)
+  }
+  const ids = shots.map((shot) => shot._id)
+  if (ids.length) await db.Screenshot.deleteMany({ _id: { $in: ids } })
+  const eventIds = [...new Set(shots.map((shot) => shot.captureEventId))]
+  if (eventIds.length) {
+    await db.CaptureEvent.updateMany(
+      { _id: { $in: eventIds }, organizationId: auth.organizationId },
+      { $set: { screenshotsRemovedAt: new Date() } },
+    )
+  }
+  await writeAudit(db, {
+    organizationId: auth.organizationId,
+    actorUserId: auth.userId,
+    action: 'screenshot.deleted',
+    resourceType: 'screenshot',
+    resourceId: null,
+    metadata: {
+      userId: input.userId,
+      date: input.date,
+      hour: input.hour ?? null,
+      from: from.toISOString(),
+      to: to.toISOString(),
+      count: ids.length,
+    },
+    ...meta,
+  })
+  return { deleted: ids.length }
 }
 
 export async function recordMonitoringSessions(
@@ -638,8 +698,11 @@ export async function deleteScreenshot(
   if (shot.thumbnailStorageKey) await storage.delete(shot.thumbnailStorageKey)
   await db.Screenshot.findByIdAndDelete(shot._id)
   const remaining = await db.Screenshot.countDocuments({ captureEventId: shot.captureEventId })
-  if (remaining === 0)
-    await db.CaptureEvent.findByIdAndDelete(shot.captureEventId).catch(() => undefined)
+  if (remaining === 0) {
+    await db.CaptureEvent.findByIdAndUpdate(shot.captureEventId, {
+      $set: { screenshotsRemovedAt: new Date() },
+    }).catch(() => undefined)
+  }
   await writeAudit(db, {
     organizationId: auth.organizationId,
     actorUserId: auth.userId,
@@ -710,13 +773,9 @@ export async function dashboardSummary(db: Db, auth: AuthContext, timeZone = 'UT
     capturedAt: { $gte: from, $lt: to },
     ...userFilter,
   }
-  const storedEventIds = await db.Screenshot.distinct('captureEventId', shotScopeFilter)
   const eventScope: Record<string, unknown> = {
     organizationId: auth.organizationId,
     capturedAt: { $gte: from, $lt: to },
-    ...(storedEventIds.length
-      ? { _id: { $in: storedEventIds } }
-      : { _id: { $in: [] as string[] } }),
   }
   if (auth.visibleUserIds) eventScope.userId = { $in: auth.visibleUserIds }
   const todayFrom = zonedDateTime(todayKey, zone)
@@ -727,7 +786,7 @@ export async function dashboardSummary(db: Db, auth: AuthContext, timeZone = 'UT
     ...userFilter,
   })
   const [events, sessions, shots, appEvents] = await Promise.all([
-    db.CaptureEvent.find(eventScope).select('capturedAt idle').limit(50_000).lean(),
+    findActivityEvents(db, eventScope, shotScopeFilter),
     db.MonitoringSession.find({
       organizationId: auth.organizationId,
       ...userFilter,
@@ -945,6 +1004,54 @@ export async function dashboardBreakdown(
     (left, right) => right.activeMs - left.activeMs || left.name.localeCompare(right.name),
   )
   return { labels, users, teams: teamTotals }
+}
+
+async function findActivityEvents(
+  db: Db,
+  eventFilter: Record<string, unknown>,
+  shotScope: Record<string, unknown>,
+) {
+  const storedEventIds = await db.Screenshot.distinct('captureEventId', shotScope)
+  return db.CaptureEvent.find({
+    ...eventFilter,
+    $or: [
+      { _id: { $in: storedEventIds } },
+      { screenshotsRemovedAt: { $type: 'date' } },
+    ],
+  })
+    .select('capturedAt idle activeMs intervalMs')
+    .sort({ capturedAt: 1 })
+    .limit(50_000)
+    .lean()
+}
+
+function applyScreenshotCounts(
+  days: DayActivity[],
+  shots: { capturedAt: Date }[],
+  timeZone: string,
+): DayActivity[] {
+  const byDate = new Map(
+    days.map((day) => [
+      day.date,
+      { ...day, count: 0, hours: Array.from({ length: 24 }, () => 0) },
+    ]),
+  )
+  for (const shot of shots) {
+    const date = localDateKey(shot.capturedAt, timeZone)
+    const hour = localHourInZone(shot.capturedAt, timeZone)
+    const existing = byDate.get(date) ?? {
+      date,
+      count: 0,
+      trackedMs: 0,
+      totalMs: 0,
+      activeMs: 0,
+      hours: Array.from({ length: 24 }, () => 0),
+    }
+    existing.count += 1
+    if (hour >= 0 && hour < 24) existing.hours[hour] = (existing.hours[hour] ?? 0) + 1
+    byDate.set(date, existing)
+  }
+  return [...byDate.values()].sort((left, right) => left.date.localeCompare(right.date))
 }
 
 function hourLabel(hour: number): string {

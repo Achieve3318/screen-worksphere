@@ -2,6 +2,9 @@ export {
   auditQuerySchema,
   captureActivityQuerySchema,
   captureEventQuerySchema,
+  deleteScreenshotsRangeSchema,
+  financeEntrySchema,
+  financeQuerySchema,
   captureModeSchema,
   completeScreenshotSchema,
   contentTypeSchema,
@@ -38,6 +41,8 @@ export {
 export type {
   CaptureEventQuery,
   CreateIncomeInput,
+  FinanceEntryInput,
+  FinanceQuery,
   CreatePaymentRequestInput,
   CreateUserInput,
   EnrollInput,

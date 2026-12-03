@@ -235,6 +235,25 @@ export const captureActivityQuerySchema = z.object({
   teamId: uuidSchema.optional(),
 })
 
+export const deleteScreenshotsRangeSchema = z.object({
+  userId: uuidSchema,
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  timeZone: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .refine((value) => {
+      try {
+        Intl.DateTimeFormat('en-US', { timeZone: value })
+        return true
+      } catch {
+        return false
+      }
+    }, 'Time zone is not recognized.'),
+  hour: z.number().int().min(0).max(23).nullable().optional(),
+})
+
 export const captureEventQuerySchema = z.object({
   cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(50).default(20),
@@ -379,6 +398,24 @@ export const updateIncomeStatusSchema = z.object({
   status: z.enum(['PENDING', 'PM_CONFIRMED', 'SENT_TO_BOSS', 'CONFIRMED']),
 })
 
+const financeDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+const financeAmount = z.string().trim().max(24).optional().nullable()
+
+export const financeQuerySchema = z.object({
+  from: financeDate,
+  to: financeDate,
+  user: z.string().trim().min(1).max(80).optional(),
+  date: financeDate.optional(),
+})
+
+export const financeEntrySchema = z.object({
+  date: financeDate,
+  userName: z.string().trim().min(1).max(80),
+  note: z.string().trim().max(200).optional().default(''),
+  income: financeAmount,
+  outcome: financeAmount,
+})
+
 export const paymentSummaryQuerySchema = z.object({
   weekFrom: z.string().datetime(),
   weekTo: z.string().datetime(),
@@ -389,6 +426,8 @@ export const paymentSummaryQuerySchema = z.object({
 export type PolicyInput = z.infer<typeof policySchema>
 export type CreatePaymentRequestInput = z.infer<typeof createPaymentRequestSchema>
 export type CreateIncomeInput = z.infer<typeof createIncomeSchema>
+export type FinanceEntryInput = z.infer<typeof financeEntrySchema>
+export type FinanceQuery = z.infer<typeof financeQuerySchema>
 export type ReportField = z.infer<typeof reportFieldSchema>
 export type SubmitReportInput = z.infer<typeof submitReportSchema>
 export type ScreenshotItemInput = z.infer<typeof screenshotItemSchema>

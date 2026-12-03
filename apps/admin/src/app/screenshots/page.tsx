@@ -2,8 +2,8 @@
 
 import { Progress } from 'antd'
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
-import { ListPagination, pageOf, useListPage } from '../../components/ListPagination'
-import { api, authorizedBlob } from '../../lib/api'
+import { api, authorizedBlob, type SessionUser } from '../../lib/api'
+import { notifyStorageChanged } from '../../lib/storageUsage'
 
 type Shot = {
   id: string
@@ -57,12 +57,16 @@ export default function ScreenshotsPage() {
   const [open, setOpen] = useState<{ eventIndex: number; shotIndex: number } | null>(null)
   const [search, setSearch] = useState('')
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
-  const [newestFirst, setNewestFirst] = useState(true)
-  const [me, setMe] = useState<{ id: string; name: string } | null>(null)
+  const [newestFirst, setNewestFirst] = useState(false)
+  const [hour, setHour] = useState<number | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [deleting, setDeleting] = useState(false)
+  const [me, setMe] = useState<{ id: string; name: string; role: SessionUser['role'] } | null>(null)
   const [meReady, setMeReady] = useState(false)
+  const canDelete = me?.role === 'OWNER' || me?.role === 'ADMIN'
 
   useEffect(() => {
-    void api<{ id: string; name: string }>('/api/v1/auth/me')
+    void api<{ id: string; name: string; role: SessionUser['role'] }>('/api/v1/auth/me')
       .then(setMe)
       .catch(() => undefined)
       .finally(() => setMeReady(true))
@@ -112,7 +116,7 @@ export default function ScreenshotsPage() {
     return () => {
       cancelled = true
     }
-  }, [month, userId, timeZone])
+  }, [month, userId, timeZone, reloadKey])
 
   useEffect(() => {
     const params = new URLSearchParams({
@@ -157,7 +161,7 @@ export default function ScreenshotsPage() {
       cancelled = true
       controller.abort()
     }
-  }, [day, userId])
+  }, [day, userId, reloadKey])
 
   const activity = useMemo(() => new Map(days.map((entry) => [entry.date, entry])), [days])
   const selected = activity.get(day)
@@ -178,15 +182,18 @@ export default function ScreenshotsPage() {
   const selectedDate = parseLocalDate(day)
   const query = search.trim().toLowerCase()
   const visible = useMemo(() => {
-    if (!query) return items
-    return items.filter((event) =>
-      [event.user.name, event.device.name, event.workNote, event.activeApp, event.activeWindow]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-        .includes(query),
-    )
-  }, [items, query])
+    const matched = query
+      ? items.filter((event) =>
+          [event.user.name, event.device.name, event.workNote, event.activeApp, event.activeWindow]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase()
+            .includes(query),
+        )
+      : items
+    if (hour == null) return matched
+    return matched.filter((event) => new Date(event.capturedAt).getHours() === hour)
+  }, [items, query, hour])
   const note = [...visible].reverse().find((event) => event.workNote)?.workNote ?? null
   const program = topProgram(visible)
   const orderedShots = useMemo(() => {
@@ -196,22 +203,51 @@ export default function ScreenshotsPage() {
       return newestFirst ? -delta : delta
     })
   }, [visible, newestFirst])
-  const [shotPageNumber, setShotPage] = useListPage(
-    `${day}|${userId}|${search}|${newestFirst}`,
-    orderedShots.length,
-    8,
-  )
-  const shotPage = pageOf(orderedShots, shotPageNumber, 8)
-  const groups = useMemo(
-    () => groupEvents(shotPage.items, newestFirst),
-    [shotPage.items, newestFirst],
-  )
+  const groups = useMemo(() => groupEvents(orderedShots, newestFirst), [orderedShots, newestFirst])
   const previousCount = activity.get(shiftDay(day, -1))?.count ?? 0
-  const shotCount = selected?.count ?? visible.length
+  const visibleShotCount = visible.reduce((sum, event) => sum + event.screenshots.length, 0)
+  const shotCount = hour == null ? (selected?.count ?? visibleShotCount) : visibleShotCount
   const shotDelta =
     previousCount === 0 ? null : Math.round(((shotCount - previousCount) / previousCount) * 100)
   const peopleToday = new Set(visible.map((event) => event.user.id)).size
   const devicesToday = new Set(visible.map((event) => event.device.id)).size
+  const personName = users.find((user) => user.id === userId)?.name ?? 'this person'
+  async function deleteDay() {
+    if (!userId) return
+    const label = selectedDate.toLocaleDateString(undefined, {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    })
+    const scope = hour == null ? label : `${label}, ${hour}:00–${hour + 1}:00`
+    if (
+      !window.confirm(
+        `Delete screenshots for ${personName} on ${scope}? Screenshots outside that time stay. Work time and active time will stay.`,
+      )
+    ) {
+      return
+    }
+    setDeleting(true)
+    setError(null)
+    try {
+      await api('/api/v1/screenshots/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          userId,
+          date: day,
+          timeZone,
+          hour,
+        }),
+      })
+      setOpen(null)
+      setReloadKey((value) => value + 1)
+      notifyStorageChanged()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Screenshots could not be deleted.')
+    } finally {
+      setDeleting(false)
+    }
+  }
   return (
     <section className="min-h-screen">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#e6ece8] bg-white px-6 py-4">
@@ -256,7 +292,14 @@ export default function ScreenshotsPage() {
 
       <div className="px-6 py-4">
         <div className="mb-3 flex justify-end">
-          <Filter value={userId} onChange={setUserId} options={users} />
+          <Filter
+            value={userId}
+            onChange={(next) => {
+              setUserId(next)
+              setHour(null)
+            }}
+            options={users}
+          />
         </div>
 
         <div className="overflow-hidden rounded-3xl border border-[#e6ece8] bg-white shadow-[0_10px_30px_-24px_rgba(22,56,47,0.45)]">
@@ -264,12 +307,21 @@ export default function ScreenshotsPage() {
             month={month}
             day={day}
             today={today}
+            hour={hour}
+            events={items}
             activity={activity}
             onMonth={(next) => setMonth(next)}
-            onDay={setDay}
+            onDay={(next) => {
+              setDay(next)
+              setHour(null)
+              setItems([])
+              setLoading(true)
+            }}
+            onHour={(next) => setHour((current) => (current === next ? null : next))}
             onToday={() => {
               setMonth(startOfMonth(new Date()))
               setDay(localDateInput())
+              setHour(null)
             }}
           />
           <div className="grid items-center gap-4 border-t border-[#eef2ef] px-5 py-5 xl:grid-cols-[minmax(12rem,0.9fr)_minmax(18rem,1.2fr)_minmax(14rem,0.8fr)]">
@@ -277,7 +329,10 @@ export default function ScreenshotsPage() {
               <select
                 className="border-0 bg-transparent p-0 text-sm font-medium"
                 value={userId}
-                onChange={(event) => setUserId(event.target.value)}
+                onChange={(event) => {
+                  setUserId(event.target.value)
+                  setHour(null)
+                }}
                 aria-label="Person"
               >
                 {users.map((user) => (
@@ -306,6 +361,16 @@ export default function ScreenshotsPage() {
               <p className="text-sm text-[var(--sv-muted)]">
                 Month {formatDuration(monthTotal)} · {formatDuration(monthActive)} active
               </p>
+              {canDelete ? (
+                <button
+                  type="button"
+                  className="mt-4 rounded-xl border border-rose-200 px-3 py-1.5 text-xs font-semibold text-[var(--sv-danger)] disabled:cursor-not-allowed disabled:opacity-45"
+                  disabled={deleting || loading || !userId || shotCount === 0}
+                  onClick={() => void deleteDay()}
+                >
+                  {deleting ? 'Deleting…' : 'Delete screenshots'}
+                </button>
+              ) : null}
             </div>
             <div className="grid gap-2 sm:grid-cols-3">
               <Stat
@@ -341,7 +406,11 @@ export default function ScreenshotsPage() {
           <p className="mt-6 text-sm text-[var(--sv-muted)]">Loading screenshots…</p>
         ) : null}
         {!loading && visible.length === 0 ? (
-          <p className="mt-6 text-sm text-[var(--sv-muted)]">No screenshots on this day.</p>
+          <p className="mt-6 text-sm text-[var(--sv-muted)]">
+            {hour == null
+              ? 'No screenshots on this day.'
+              : `No screenshots between ${hour}:00 and ${hour + 1}:00.`}
+          </p>
         ) : null}
 
         <div className="mt-5 space-y-6">
@@ -396,12 +465,6 @@ export default function ScreenshotsPage() {
             </section>
           ))}
         </div>
-        <ListPagination
-          page={shotPage.current}
-          total={orderedShots.length}
-          pageSize={8}
-          onChange={setShotPage}
-        />
       </div>
       {open ? (
         <Viewer
@@ -711,21 +774,120 @@ function Filter({
   )
 }
 
+function HourPicker({
+  hour,
+  events,
+  onHour,
+}: {
+  hour: number | null
+  events: EventItem[]
+  onHour: (hour: number) => void
+}) {
+  return (
+    <div className="px-1 pb-4">
+      <div className="grid w-full grid-cols-[repeat(25,minmax(0,1fr))] gap-1">
+        {Array.from({ length: 25 }, (_, value) => {
+          const coverage = value < 24 ? hourCoverage(events, value) : { count: 0, spans: [] }
+          const selected = hour === value
+          const label = `${value}:00`
+          return (
+            <button
+              key={value}
+              type="button"
+              title={
+                value === 24
+                  ? '24:00'
+                  : coverage.count > 0
+                    ? `${coverage.label} · ${coverage.count} screenshot${coverage.count === 1 ? '' : 's'}`
+                    : `${value}:00 – ${value + 1}:00 · no screenshots`
+              }
+              aria-pressed={value < 24 ? selected : undefined}
+              aria-label={value === 24 ? '24:00' : label}
+              className={`flex h-16 flex-col items-center justify-between rounded-xl px-0.5 pt-1.5 pb-1 ${
+                selected
+                  ? 'bg-[#e8f6ef] text-[#1f8a5b] ring-2 ring-[#1f8a5b]'
+                  : value === 24
+                    ? 'cursor-default text-[var(--sv-ink)]'
+                    : 'text-[var(--sv-ink)] hover:bg-[#f3f6f4]'
+              }`}
+              onClick={() => {
+                if (value < 24) onHour(value)
+              }}
+            >
+              <span className="text-xs leading-none font-semibold whitespace-nowrap tabular-nums">
+                {value}
+              </span>
+              <span className="relative h-7 w-full overflow-hidden rounded-md bg-[#e7eeea]">
+                {coverage.spans.map((span) => (
+                  <span
+                    key={`${span.start}-${span.end}`}
+                    className="absolute top-0 h-full bg-[#1f8a5b]"
+                    style={{
+                      left: `${(span.start / 60) * 100}%`,
+                      width: `${Math.max(((span.end - span.start) / 60) * 100, 2)}%`,
+                    }}
+                  />
+                ))}
+              </span>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function hourCoverage(events: EventItem[], hour: number): {
+  count: number
+  label: string
+  spans: { start: number; end: number }[]
+} {
+  const minutes = new Set<number>()
+  let count = 0
+  for (const event of events) {
+    if (event.screenshots.length === 0) continue
+    const date = new Date(event.capturedAt)
+    if (date.getHours() !== hour) continue
+    minutes.add(date.getMinutes())
+    count += event.screenshots.length
+  }
+  const spans: { start: number; end: number }[] = []
+  for (const minute of [...minutes].sort((left, right) => left - right)) {
+    const current = spans.at(-1)
+    if (current && minute <= current.end) current.end = minute + 1
+    else spans.push({ start: minute, end: minute + 1 })
+  }
+  const label = spans
+    .map((span) => `${clock(hour, span.start)} – ${clock(hour, span.end - 1)}`)
+    .join(', ')
+  return { count, label, spans }
+}
+
+function clock(hour: number, minute: number): string {
+  return `${hour}:${String(minute).padStart(2, '0')}`
+}
+
 function MonthStrip({
   month,
   day,
   today,
+  hour,
+  events,
   activity,
   onMonth,
   onDay,
+  onHour,
   onToday,
 }: {
   month: Date
   day: string
   today: string
+  hour: number | null
+  events: EventItem[]
   activity: Map<string, DayActivity>
   onMonth: (month: Date) => void
   onDay: (day: string) => void
+  onHour: (hour: number) => void
   onToday: () => void
 }) {
   const count = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
@@ -795,6 +957,7 @@ function MonthStrip({
           })}
         </div>
       </div>
+      <HourPicker hour={hour} events={events} onHour={onHour} />
     </div>
   )
 }
@@ -831,7 +994,9 @@ function HourBar({ events }: { events: EventItem[] }) {
             <div
               key={`${block.start}-${block.end}`}
               title={`${formatClock(block.start)} – ${formatClock(block.end)}`}
-              className="absolute top-0 h-full rounded-full bg-gradient-to-r from-[var(--sv-teal)] to-[var(--sv-mint)]"
+              className={`absolute top-0 h-full rounded-full ${
+                block.active ? 'bg-[#1f8a5b]' : 'bg-[#b7c9c0]'
+              }`}
               style={{
                 left: `${(block.start / 1440) * 100}%`,
                 width: `${Math.max((block.end - block.start) / 1440, 0.004) * 100}%`,
@@ -938,21 +1103,22 @@ function formatTime(value: string): string {
 
 const TRACKED_GAP_MS = 15 * 60 * 1000
 
-function trackedBlocks(events: EventItem[]): { start: number; end: number }[] {
+function trackedBlocks(events: EventItem[]): { start: number; end: number; active: boolean }[] {
   const sorted = [...events].sort(
     (left, right) => +new Date(left.capturedAt) - +new Date(right.capturedAt),
   )
-  const blocks: { start: number; end: number }[] = []
+  const blocks: { start: number; end: number; active: boolean }[] = []
   for (let index = 1; index < sorted.length; index += 1) {
     const previous = sorted[index - 1]!
     const current = sorted[index]!
     const gap = +new Date(current.capturedAt) - +new Date(previous.capturedAt)
-    if (previous.idle || current.idle || gap <= 0 || gap > TRACKED_GAP_MS) continue
+    if (gap <= 0 || gap > TRACKED_GAP_MS) continue
     const start = minutesOfDay(previous.capturedAt)
     const end = minutesOfDay(current.capturedAt)
+    const active = !current.idle
     const last = blocks.at(-1)
-    if (last && start <= last.end + 1) last.end = Math.max(last.end, end)
-    else blocks.push({ start, end })
+    if (last && last.active === active && start <= last.end + 1) last.end = Math.max(last.end, end)
+    else blocks.push({ start, end, active })
   }
   return blocks
 }
@@ -1106,6 +1272,13 @@ function Viewer({
       for (const objectUrl of created) URL.revokeObjectURL(objectUrl)
     }
   }, [current, shotKey])
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
   useEffect(() => {
     const node = stageRef.current
     if (!node) return

@@ -20,6 +20,7 @@ const OrganizationSchema = SchemaWithId(
   {
     name: { type: String, required: true },
     slug: { type: String, required: true, unique: true },
+    financePasswordHash: { type: String, default: null },
   },
   { timestamps: true },
 )
@@ -99,6 +100,7 @@ const CaptureEventSchema = SchemaWithId(
     idle: { type: Boolean, default: false },
     activeMs: { type: Number, default: null },
     intervalMs: { type: Number, default: null },
+    screenshotsRemovedAt: { type: Date, default: null },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 )
@@ -314,6 +316,30 @@ const IncomeEntrySchema = SchemaWithId(
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 )
+const FinanceEntrySchema = SchemaWithId(
+  {
+    organizationId: { type: String, required: true },
+    date: { type: String, required: true },
+    userName: { type: String, required: true },
+    note: { type: String, default: '' },
+    incomeMinor: { type: String, default: null },
+    outcomeMinor: { type: String, default: null },
+    createdByUserId: { type: String, required: true },
+  },
+  { timestamps: true },
+)
+FinanceEntrySchema.index({ organizationId: 1, date: 1 })
+FinanceEntrySchema.index({ organizationId: 1, userName: 1 })
+
+const FinanceUserSchema = SchemaWithId(
+  {
+    organizationId: { type: String, required: true },
+    name: { type: String, required: true },
+  },
+  { timestamps: true },
+)
+FinanceUserSchema.index({ organizationId: 1, name: 1 }, { unique: true })
+
 IncomeEntrySchema.index({ organizationId: 1, createdAt: 1 })
 IncomeEntrySchema.index({ createdByUserId: 1, createdAt: 1 })
 IncomeEntrySchema.index({ recipientUserId: 1 })
@@ -353,6 +379,8 @@ export type ScreenshotReceiveResponseDoc = InferSchemaType<typeof ScreenshotRece
   id: string
 }
 export type IncomeEntryDoc = InferSchemaType<typeof IncomeEntrySchema> & { _id: string; id: string }
+export type FinanceEntryDoc = InferSchemaType<typeof FinanceEntrySchema> & { _id: string; id: string }
+export type FinanceUserDoc = InferSchemaType<typeof FinanceUserSchema> & { _id: string; id: string }
 
 export const Organization = reuse<OrganizationDoc>('Organization', OrganizationSchema)
 export const User = reuse<UserDoc>('User', UserSchema)
@@ -379,6 +407,8 @@ export const ScreenshotReceiveResponse = reuse<ScreenshotReceiveResponseDoc>(
   ScreenshotReceiveResponseSchema,
 )
 export const IncomeEntry = reuse<IncomeEntryDoc>('IncomeEntry', IncomeEntrySchema)
+export const FinanceEntry = reuse<FinanceEntryDoc>('FinanceEntry', FinanceEntrySchema)
+export const FinanceUser = reuse<FinanceUserDoc>('FinanceUser', FinanceUserSchema)
 
 export const db = {
   Organization,
@@ -400,6 +430,8 @@ export const db = {
   ScreenshotReceiveRequest,
   ScreenshotReceiveResponse,
   IncomeEntry,
+  FinanceEntry,
+  FinanceUser,
 }
 
 export type Db = typeof db

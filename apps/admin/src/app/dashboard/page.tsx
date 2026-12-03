@@ -46,7 +46,7 @@ export default function DashboardPage() {
   const [breakdown, setBreakdown] = useState<Breakdown | null>(null)
   const [group, setGroup] = useState<'user' | 'team'>('user')
   const [method, setMethod] = useState<'card' | 'graph'>('card')
-  const [period, setPeriod] = useState<'today' | '7d' | '30d'>('7d')
+  const [period, setPeriod] = useState<'today' | '7d' | '30d'>('today')
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone

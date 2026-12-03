@@ -7,12 +7,15 @@ import {
   auditQuerySchema,
   captureActivityQuerySchema,
   captureEventQuerySchema,
+  deleteScreenshotsRangeSchema,
   completeScreenshotSchema,
   createTeamSchema,
   createUserSchema,
   enrollSchema,
   loginSchema,
   monitoringSessionsSchema,
+  financeEntrySchema,
+  financeQuerySchema,
   paymentSummaryQuerySchema,
   policySchema,
   passwordSchema,
@@ -42,6 +45,7 @@ import { ApiError, sendError } from './errors.js'
 import { RealtimeHub } from './realtime.js'
 import * as chat from './services/chat.js'
 import * as identity from './services/identity.js'
+import * as finance from './services/finance.js'
 import * as payments from './services/payments.js'
 import * as reports from './services/reports.js'
 import * as receive from './services/screenshotReceive.js'
@@ -653,6 +657,60 @@ export async function buildApp(
       .send(file.body)
   })
 
+  app.get('/api/v1/finance/password', async (request, reply) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    return reply.header('cache-control', 'no-store').send(await finance.financePasswordStatus(deps.db, auth))
+  })
+
+  app.post('/api/v1/finance/password', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    const body = z
+      .object({
+        password: passwordSchema,
+        currentPassword: z.string().max(200).optional(),
+      })
+      .parse(request.body)
+    return finance.setFinancePassword(deps.db, auth, body.password, body.currentPassword, meta(request))
+  })
+
+  app.post('/api/v1/finance/password/verify', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    const body = z.object({ password: z.string().min(1).max(200) }).parse(request.body)
+    return finance.verifyFinancePassword(deps.db, auth, body.password)
+  })
+
+  app.get('/api/v1/finance', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    const query = financeQuerySchema.parse(request.query)
+    return finance.listFinance(deps.db, auth, query)
+  })
+
+  app.post('/api/v1/finance', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    const body = financeEntrySchema.parse(request.body)
+    return finance.createFinanceEntry(deps.db, auth, body, meta(request))
+  })
+
+  app.patch('/api/v1/finance/:id', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    const params = z.object({ id: z.string().uuid() }).parse(request.params)
+    const body = financeEntrySchema.parse(request.body)
+    return finance.updateFinanceEntry(deps.db, auth, params.id, body, meta(request))
+  })
+
+  app.delete('/api/v1/finance/:id', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'finance:manage')
+    const params = z.object({ id: z.string().uuid() }).parse(request.params)
+    return finance.deleteFinanceEntry(deps.db, auth, params.id, meta(request))
+  })
+
   app.patch('/api/v1/organization', async (request) => {
     const auth = requireAuth(request)
     requireAction(auth, 'org:manage')
@@ -808,6 +866,13 @@ export async function buildApp(
       return reply.send(stored.body)
     },
   )
+
+  app.post('/api/v1/screenshots/bulk-delete', async (request) => {
+    const auth = requireAuth(request)
+    requireAction(auth, 'screenshots:delete')
+    const body = deleteScreenshotsRangeSchema.parse(request.body)
+    return shots.deleteScreenshotsInRange(deps.db, deps.storage, auth, body, meta(request))
+  })
 
   app.delete('/api/v1/screenshots/:id', async (request) => {
     const auth = requireAuth(request)

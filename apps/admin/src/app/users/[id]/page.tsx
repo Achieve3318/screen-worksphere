@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 import { PageFrame, Panel } from '../../../components/PageFrame'
 import { ReceiveControl, type ReceivePhase } from '../../../components/ReceiveControl'
 import { api, type SessionUser } from '../../../lib/api'
+import { notifyStorageChanged } from '../../../lib/storageUsage'
 import { connectRealtime } from '../../../lib/realtime'
 
 type UserDetail = {
@@ -14,6 +15,7 @@ type UserDetail = {
   role: 'ADMIN' | 'MANAGER' | 'PAYMENT_MANAGER' | 'MEMBER' | 'OWNER'
   disabledAt: string | null
   teams: { id: string; name: string }[]
+  lastUploadedAt: string | null
 }
 
 type Team = { id: string; name: string }
@@ -113,6 +115,7 @@ export default function UserDetailPage() {
               uploaded={receive?.uploaded ?? 0}
               total={receive?.total ?? 0}
               busy={receiving}
+              updatedAt={user.lastUploadedAt}
               onReceive={() => {
                 setActionError(null)
                 setReceiving(true)
@@ -235,7 +238,10 @@ export default function UserDetailPage() {
                 )
                 if (!ok) return
                 void api(`/api/v1/users/${user.id}`, { method: 'DELETE' })
-                  .then(() => router.push('/users'))
+                  .then(() => {
+                    notifyStorageChanged()
+                    router.push('/users')
+                  })
                   .catch((caught: Error) => setError(caught.message))
               }}
             >

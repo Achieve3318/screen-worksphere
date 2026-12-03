@@ -5,12 +5,14 @@ import { usePathname } from 'next/navigation'
 import { useEffect, useState, type ReactNode } from 'react'
 import { brand } from '@screenvault/shared/brand'
 import { api, type SessionUser } from '../lib/api'
+import { storageChangedEvent } from '../lib/storageUsage'
 
 const links = [
   ['/dashboard', 'Overview', 'grid'],
   ['/users', 'People', 'people'],
   ['/devices', 'Devices', 'monitor'],
   ['/screenshots', 'Screenshots', 'image'],
+  ['/finance', 'Finance', 'wallet'],
   ['/audit-log', 'Audit log', 'list'],
   ['/settings', 'Setting', 'sliders'],
 ] as const
@@ -28,26 +30,33 @@ export function Shell({
   const manager = user.role === 'MANAGER'
   const visible = links.filter(([href]) => {
     if (user.role === 'MEMBER' || user.role === 'PAYMENT_MANAGER') return false
-    if (manager && (href === '/settings' || href === '/audit-log')) return false
+    if (manager && (href === '/settings' || href === '/audit-log' || href === '/finance')) return false
     return true
   })
   const [storage, setStorage] = useState<{ used: number; cap: number | null } | null>(null)
   const [accountOpen, setAccountOpen] = useState(false)
   useEffect(() => {
     let cancelled = false
-    void (async () => {
-      const summary = await api<{ storageUsedBytes: number }>('/api/v1/dashboard').catch(() => null)
-      const policy = await api<{ maxLocalStorageGB: number }>('/api/v1/policy').catch(() => null)
-      if (cancelled || !summary) return
-      setStorage({
-        used: summary.storageUsedBytes,
-        cap: policy ? policy.maxLocalStorageGB * 1024 * 1024 * 1024 : null,
-      })
-    })()
+    const load = () => {
+      void (async () => {
+        const summary = await api<{ storageUsedBytes: number }>('/api/v1/dashboard').catch(
+          () => null,
+        )
+        const policy = await api<{ maxLocalStorageGB: number }>('/api/v1/policy').catch(() => null)
+        if (cancelled || !summary) return
+        setStorage({
+          used: summary.storageUsedBytes,
+          cap: policy ? policy.maxLocalStorageGB * 1024 * 1024 * 1024 : null,
+        })
+      })()
+    }
+    load()
+    window.addEventListener(storageChangedEvent, load)
     return () => {
       cancelled = true
+      window.removeEventListener(storageChangedEvent, load)
     }
-  }, [])
+  }, [pathname])
   const usedLabel = storage ? formatBytes(storage.used) : '—'
   const capLabel = storage?.cap ? formatBytes(storage.cap) : null
   const percent =
