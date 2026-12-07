@@ -43,7 +43,8 @@ export function withIds<T extends Record<string, unknown>>(docs: T[]): Array<T &
   return docs.map((doc) => withId(doc)!)
 }
 
-export function SchemaWithId(definition: Record<string, unknown>, options: SchemaOptions = {}) {
+// Use `any` so mongoose InferSchemaType does not collapse to empty/_id-only docs.
+export function SchemaWithId(definition: any, options: SchemaOptions = {}) {
   return new Schema(
     {
       _id: idField(),

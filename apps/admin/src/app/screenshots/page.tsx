@@ -843,7 +843,8 @@ function HourPicker({
     <div className="px-1 pb-4">
       <div className="grid w-full grid-cols-[repeat(25,minmax(0,1fr))] gap-1">
         {Array.from({ length: 25 }, (_, value) => {
-          const coverage = value < 24 ? hourCoverage(events, value) : { count: 0, spans: [] }
+          const coverage =
+            value < 24 ? hourCoverage(events, value) : { count: 0, label: '', spans: [] as { start: number; end: number }[] }
           const selected = hour === value
           const confirmed = confirmedHours.has(value)
           const label = `${value}:00`

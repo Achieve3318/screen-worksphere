@@ -1,4 +1,4 @@
-import mongoose, { Schema, model, type InferSchemaType, type Model } from 'mongoose'
+import mongoose, { Schema, model, type Model } from 'mongoose'
 import { SchemaWithId } from './common.js'
 import {
   CaptureModes,
@@ -349,39 +349,28 @@ function reuse<T>(name: string, schema: Parameters<typeof model>[1]): Model<T> {
   return (mongoose.models[name] as Model<T>) || model<T>(name, schema)
 }
 
-export type OrganizationDoc = InferSchemaType<typeof OrganizationSchema> & { _id: string; id: string }
-export type UserDoc = InferSchemaType<typeof UserSchema> & { _id: string; id: string }
-export type TeamDoc = InferSchemaType<typeof TeamSchema> & { _id: string; id: string }
-export type TeamMemberDoc = InferSchemaType<typeof TeamMemberSchema> & { _id: string; id: string }
-export type DeviceDoc = InferSchemaType<typeof DeviceSchema> & { _id: string; id: string }
-export type MonitoringSessionDoc = InferSchemaType<typeof MonitoringSessionSchema> & {
-  _id: string
-  id: string
-}
-export type CaptureEventDoc = InferSchemaType<typeof CaptureEventSchema> & { _id: string; id: string }
-export type ScreenshotDoc = InferSchemaType<typeof ScreenshotSchema> & { _id: string; id: string }
-export type ScreenshotPolicyDoc = InferSchemaType<typeof ScreenshotPolicySchema> & {
-  _id: string
-  id: string
-}
-export type WorkReportDoc = InferSchemaType<typeof WorkReportSchema> & { _id: string; id: string }
-export type ChatMessageDoc = InferSchemaType<typeof ChatMessageSchema> & { _id: string; id: string }
-export type ChatReadDoc = InferSchemaType<typeof ChatReadSchema> & { _id: string; id: string }
-export type UploadSessionDoc = InferSchemaType<typeof UploadSessionSchema> & { _id: string; id: string }
-export type RefreshTokenDoc = InferSchemaType<typeof RefreshTokenSchema> & { _id: string; id: string }
-export type AuditLogDoc = InferSchemaType<typeof AuditLogSchema> & { _id: string; id: string }
-export type PaymentRequestDoc = InferSchemaType<typeof PaymentRequestSchema> & { _id: string; id: string }
-export type ScreenshotReceiveRequestDoc = InferSchemaType<typeof ScreenshotReceiveRequestSchema> & {
-  _id: string
-  id: string
-}
-export type ScreenshotReceiveResponseDoc = InferSchemaType<typeof ScreenshotReceiveResponseSchema> & {
-  _id: string
-  id: string
-}
-export type IncomeEntryDoc = InferSchemaType<typeof IncomeEntrySchema> & { _id: string; id: string }
-export type FinanceEntryDoc = InferSchemaType<typeof FinanceEntrySchema> & { _id: string; id: string }
-export type FinanceUserDoc = InferSchemaType<typeof FinanceUserSchema> & { _id: string; id: string }
+/** Loose docs — SchemaWithId breaks mongoose InferSchemaType / FlattenMaps field inference. */
+export type OrganizationDoc = any
+export type UserDoc = any
+export type TeamDoc = any
+export type TeamMemberDoc = any
+export type DeviceDoc = any
+export type MonitoringSessionDoc = any
+export type CaptureEventDoc = any
+export type ScreenshotDoc = any
+export type ScreenshotPolicyDoc = any
+export type WorkReportDoc = any
+export type ChatMessageDoc = any
+export type ChatReadDoc = any
+export type UploadSessionDoc = any
+export type RefreshTokenDoc = any
+export type AuditLogDoc = any
+export type PaymentRequestDoc = any
+export type ScreenshotReceiveRequestDoc = any
+export type ScreenshotReceiveResponseDoc = any
+export type IncomeEntryDoc = any
+export type FinanceEntryDoc = any
+export type FinanceUserDoc = any
 
 export const Organization = reuse<OrganizationDoc>('Organization', OrganizationSchema)
 export const User = reuse<UserDoc>('User', UserSchema)
