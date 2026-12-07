@@ -10,6 +10,7 @@ type Entry = {
   id: string
   date: string
   userName: string
+  currency: string
   note: string
   income: string | null
   outcome: string | null
@@ -25,6 +26,7 @@ type UserStat = {
 type Ledger = {
   items: Entry[]
   users: string[]
+  currencies: string[]
   summary: { income: string; outcome: string; net: string; count: number }
   byUser: UserStat[]
 }
@@ -34,6 +36,7 @@ type Draft = {
   income: string
   outcome: string
   userName: string
+  currency: string
   note: string
 }
 
@@ -124,6 +127,7 @@ export default function FinancePage() {
       income: '',
       outcome: '',
       userName: user,
+      currency: '',
       note: '',
     })
     setError(null)
@@ -137,6 +141,7 @@ export default function FinancePage() {
       income: plainAmount(selected.income),
       outcome: plainAmount(selected.outcome),
       userName: selected.userName,
+      currency: selected.currency ?? '',
       note: selected.note,
     })
     setError(null)
@@ -156,6 +161,7 @@ export default function FinancePage() {
         body: JSON.stringify({
           date: draft.date,
           userName: draft.userName.trim(),
+          currency: draft.currency.trim(),
           note: draft.note,
           income: draft.income.trim() || null,
           outcome: draft.outcome.trim() || null,
@@ -397,6 +403,7 @@ export default function FinancePage() {
                 <th className="w-36 border-b border-[#e6ece8] px-4 py-2.5 text-right font-semibold">Income</th>
                 <th className="w-36 border-b border-[#e6ece8] px-4 py-2.5 text-right font-semibold">Outcome</th>
                 <th className="w-40 border-b border-[#e6ece8] px-4 py-2.5 text-left font-semibold">User</th>
+                <th className="w-28 border-b border-[#e6ece8] px-4 py-2.5 text-left font-semibold">Currency</th>
                 <th className="border-b border-[#e6ece8] px-4 py-2.5 text-left font-semibold">Note</th>
               </tr>
             </thead>
@@ -434,7 +441,10 @@ export default function FinancePage() {
                         ''
                       )}
                     </td>
-                    <td className={`${sheetCell} text-[var(--sv-ink)]`}>{row?.note ?? ''}</td>
+                    <td className={`${sheetCell} text-[var(--sv-ink)]`}>{row?.currency ?? ''}</td>
+                    <td className={`${sheetCell} max-w-[18rem] truncate text-[var(--sv-ink)]`}>
+                      {row ? <NoteText value={row.note} /> : ''}
+                    </td>
                   </tr>
                 )
               })}
@@ -509,10 +519,25 @@ export default function FinancePage() {
                 />
               </label>
               <label className="grid gap-1 text-sm">
+                Currency
+                <AutoComplete
+                  style={{ width: '100%' }}
+                  value={draft.currency}
+                  options={(ledger?.currencies ?? []).map((name) => ({ value: name }))}
+                  placeholder="Type a currency or choose a saved one"
+                  filterOption={(inputValue, option) =>
+                    String(option?.value ?? '')
+                      .toLowerCase()
+                      .includes(inputValue.trim().toLowerCase())
+                  }
+                  onChange={(value) => setDraft({ ...draft, currency: value })}
+                />
+              </label>
+              <label className="grid gap-1 text-sm">
                 Note
                 <input
                   className={fieldClass}
-                  placeholder="USDT/USDC"
+                  placeholder="Optional note"
                   value={draft.note}
                   onChange={(event) => setDraft({ ...draft, note: event.target.value })}
                 />
@@ -581,6 +606,37 @@ function Initial({ name }: { name: string }) {
       {letter}
     </span>
   )
+}
+
+function NoteText({ value }: { value: string }) {
+  const href = linkHref(value)
+  if (!href) return <>{value}</>
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="finance-note-link"
+      title={value}
+      onClick={(event) => event.stopPropagation()}
+    >
+      {value}
+    </a>
+  )
+}
+
+function linkHref(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  try {
+    const url = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    if (!trimmed.includes('.') && !trimmed.includes('://')) return null
+    if (!/^[a-z0-9.-]+\.[a-z]{2,}/i.test(url.hostname)) return null
+    return url.toString()
+  } catch {
+    return null
+  }
 }
 
 function Amount({ value, negative = false }: { value: string | null; negative?: boolean }) {

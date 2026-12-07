@@ -411,6 +411,7 @@ export const financeQuerySchema = z.object({
 export const financeEntrySchema = z.object({
   date: financeDate,
   userName: z.string().trim().min(1).max(80),
+  currency: z.string().trim().max(40).optional().default(''),
   note: z.string().trim().max(200).optional().default(''),
   income: financeAmount,
   outcome: financeAmount,

@@ -867,13 +867,6 @@ export async function buildApp(
     },
   )
 
-  app.post('/api/v1/screenshots/bulk-delete', async (request) => {
-    const auth = requireAuth(request)
-    requireAction(auth, 'screenshots:delete')
-    const body = deleteScreenshotsRangeSchema.parse(request.body)
-    return shots.deleteScreenshotsInRange(deps.db, deps.storage, auth, body, meta(request))
-  })
-
   app.delete('/api/v1/screenshots/:id', async (request) => {
     const auth = requireAuth(request)
     requireAction(auth, 'screenshots:delete')

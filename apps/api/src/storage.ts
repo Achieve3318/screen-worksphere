@@ -92,19 +92,9 @@ export class LocalFilesystemStorage implements ScreenshotStorage {
     const full = this.resolve(key)
     await mkdir(path.dirname(full), { recursive: true })
     const temporary = `${full}.${randomUUID()}.tmp`
-    const typeTemporary = `${full}.${randomUUID()}.type.tmp`
-    try {
-      await writeFile(temporary, body)
-      await writeFile(typeTemporary, contentType)
-      // Windows often locks a new file for a moment (Defender, indexer). A single
-      // rename then fails with EBUSY and the whole screenshot upload is retried.
-      await replaceFile(temporary, full)
-      await replaceFile(typeTemporary, `${full}.content-type`)
-    } catch (error) {
-      await rm(temporary, { force: true })
-      await rm(typeTemporary, { force: true })
-      throw error
-    }
+    await writeFile(temporary, body)
+    await writeFile(`${full}.content-type`, contentType)
+    await replaceFile(temporary, full)
   }
 
   async get(key: string): Promise<StoredObject | null> {
@@ -254,6 +244,23 @@ export class S3CompatibleStorage implements ScreenshotStorage {
   }
 }
 
+function isNotFound(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
+}
+
+function isMissingS3(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const name = 'name' in error ? String(error.name) : ''
+  const status =
+    '$metadata' in error &&
+    error.$metadata &&
+    typeof error.$metadata === 'object' &&
+    'httpStatusCode' in error.$metadata
+      ? Number(error.$metadata.httpStatusCode)
+      : 0
+  return name === 'NotFound' || name === 'NoSuchKey' || status === 404
+}
+
 const REPLACE_DELAYS_MS = [0, 50, 100, 200, 400, 800, 1600, 3200]
 
 function errorCode(error: unknown): string {
@@ -293,21 +300,4 @@ async function replaceFile(temporary: string, destination: string): Promise<void
     }
   }
   throw last
-}
-
-function isNotFound(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
-}
-
-function isMissingS3(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false
-  const name = 'name' in error ? String(error.name) : ''
-  const status =
-    '$metadata' in error &&
-    error.$metadata &&
-    typeof error.$metadata === 'object' &&
-    'httpStatusCode' in error.$metadata
-      ? Number(error.$metadata.httpStatusCode)
-      : 0
-  return name === 'NotFound' || name === 'NoSuchKey' || status === 404
 }

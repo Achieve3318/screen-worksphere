@@ -242,7 +242,6 @@ export default function UserDetailPage() {
                     notifyStorageChanged()
                     router.push('/users')
                   })
-                  .catch((caught: Error) => setError(caught.message))
               }}
             >
               Delete person

@@ -321,6 +321,7 @@ const FinanceEntrySchema = SchemaWithId(
     organizationId: { type: String, required: true },
     date: { type: String, required: true },
     userName: { type: String, required: true },
+    currency: { type: String, default: '' },
     note: { type: String, default: '' },
     incomeMinor: { type: String, default: null },
     outcomeMinor: { type: String, default: null },

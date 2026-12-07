@@ -13,6 +13,17 @@ a {
   text-decoration: none;
 }
 
+a.finance-note-link {
+  color: #5b9fd4;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+a.finance-note-link:hover {
+  color: #3d86c4;
+}
+
 h1 {
   letter-spacing: -0.035em;
 }

@@ -27,6 +27,7 @@ function present(row: {
   _id: string
   date: string
   userName: string
+  currency?: string | null
   note: string
   incomeMinor?: string | null
   outcomeMinor?: string | null
@@ -35,6 +36,7 @@ function present(row: {
     id: row._id,
     date: row.date,
     userName: row.userName,
+    currency: row.currency ?? '',
     note: row.note ?? '',
     income: presentAmount(row.incomeMinor),
     outcome: presentAmount(row.outcomeMinor),
@@ -77,10 +79,11 @@ export async function listFinance(db: Db, auth: AuthContext, query: FinanceQuery
     organizationId: auth.organizationId,
     date: { $gte: query.from, $lte: query.to },
   }
-  const [inRange, saved, used] = await Promise.all([
+  const [inRange, saved, used, usedCurrencies] = await Promise.all([
     db.FinanceEntry.find(ranged).sort({ date: 1, createdAt: 1 }).limit(5_000).lean(),
     db.FinanceUser.find({ organizationId: auth.organizationId }).select('name').lean(),
     db.FinanceEntry.distinct('userName', { organizationId: auth.organizationId }),
+    db.FinanceEntry.distinct('currency', { organizationId: auth.organizationId }),
   ])
   const known = new Set(saved.map((row) => row.name))
   const missing = used.map(String).filter((name) => name && !known.has(name))
@@ -88,6 +91,11 @@ export async function listFinance(db: Db, auth: AuthContext, query: FinanceQuery
     await Promise.all(missing.map((name) => rememberUser(db, auth.organizationId, name)))
   }
   const users = [...new Set([...known, ...used.map(String), ...missing])]
+    .filter(Boolean)
+    .sort((left, right) => left.localeCompare(right))
+  const currencies = usedCurrencies
+    .map(String)
+    .map((value) => value.trim())
     .filter(Boolean)
     .sort((left, right) => left.localeCompare(right))
   const matched = query.user ? inRange.filter((row) => row.userName === query.user) : inRange
@@ -108,6 +116,7 @@ export async function listFinance(db: Db, auth: AuthContext, query: FinanceQuery
   return {
     items: items.map(present),
     users,
+    currencies,
     summary: presentSummary(inRange),
     byUser,
   }
@@ -126,6 +135,7 @@ export async function createFinanceEntry(
     organizationId: auth.organizationId,
     date: input.date,
     userName,
+    currency: input.currency?.trim() ?? '',
     note: input.note?.trim() ?? '',
     incomeMinor: amounts.income?.toString() ?? null,
     outcomeMinor: amounts.outcome?.toString() ?? null,
@@ -144,6 +154,7 @@ export async function createFinanceEntry(
     _id: created._id,
     date: created.date,
     userName: created.userName,
+    currency: created.currency,
     note: created.note,
     incomeMinor: created.incomeMinor,
     outcomeMinor: created.outcomeMinor,
@@ -166,6 +177,7 @@ export async function updateFinanceEntry(
       $set: {
         date: input.date,
         userName,
+        currency: input.currency?.trim() ?? '',
         note: input.note?.trim() ?? '',
         incomeMinor: amounts.income?.toString() ?? null,
         outcomeMinor: amounts.outcome?.toString() ?? null,

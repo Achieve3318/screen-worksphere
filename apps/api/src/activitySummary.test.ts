@@ -27,30 +27,6 @@ describe('capture activity summary', () => {
     expect(days[0]?.hours[2]).toBe(2)
   })
 
-  it('keeps idle capture intervals in the total and uses recorded active time', () => {
-    const started = new Date('2026-12-03T01:10:21.000Z')
-    const days = summarizeCaptureActivity(
-      [
-        { capturedAt: started, idle: false, activeMs: 18_000, intervalMs: 30_000 },
-        {
-          capturedAt: new Date(started.getTime() + 32_000),
-          idle: true,
-          activeMs: 0,
-          intervalMs: 30_000,
-        },
-        {
-          capturedAt: new Date(started.getTime() + 64_000),
-          idle: false,
-          activeMs: 30_000,
-          intervalMs: 30_000,
-        },
-      ],
-      'UTC',
-    )
-    expect(days[0]?.totalMs).toBe(90_000)
-    expect(days[0]?.activeMs).toBe(48_000)
-  })
-
   it('uses monitored session time for the total and the active portion', () => {
     const captured = summarizeCaptureActivity(
       [
@@ -73,18 +49,6 @@ describe('capture activity summary', () => {
     expect(days[0]?.date).toBe('2026-10-02')
     expect(days[0]?.activeMs).toBe(25 * 60 * 1000)
     expect(days[0]?.totalMs).toBe(35 * 60 * 1000)
-  })
-
-  it('limits screenshot deletion to the selected local day or hour', () => {
-    const day = screenshotDeleteWindow('2026-12-03', 'Asia/Shanghai', null)
-    expect(day.from.toISOString()).toBe('2026-12-02T16:00:00.000Z')
-    expect(day.to.toISOString()).toBe('2026-12-03T15:59:59.999Z')
-    const hour = screenshotDeleteWindow('2026-12-03', 'Asia/Shanghai', 1)
-    expect(hour.from.toISOString()).toBe('2026-12-02T17:00:00.000Z')
-    expect(hour.to.toISOString()).toBe('2026-12-02T17:59:59.999Z')
-    const later = new Date('2026-12-02T18:08:24.027Z')
-    expect(later >= hour.from && later <= hour.to).toBe(false)
-    expect(later >= day.from && later <= day.to).toBe(true)
   })
 
   it('splits active time across the buckets a session overlaps', () => {

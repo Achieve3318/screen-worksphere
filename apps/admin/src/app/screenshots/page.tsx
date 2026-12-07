@@ -61,9 +61,27 @@ export default function ScreenshotsPage() {
   const [hour, setHour] = useState<number | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
   const [deleting, setDeleting] = useState(false)
+  const [confirmedHours, setConfirmedHours] = useState<Set<string>>(() => loadConfirmedHours())
   const [me, setMe] = useState<{ id: string; name: string; role: SessionUser['role'] } | null>(null)
   const [meReady, setMeReady] = useState(false)
   const canDelete = me?.role === 'OWNER' || me?.role === 'ADMIN'
+
+  function toggleHourConfirmed(hourValue: number) {
+    if (!userId) return
+    const key = hourConfirmKey(userId, day, hourValue)
+    setConfirmedHours((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      saveConfirmedHours(next)
+      return next
+    })
+  }
+
+  function isHourConfirmed(hourValue: number): boolean {
+    if (!userId) return false
+    return confirmedHours.has(hourConfirmKey(userId, day, hourValue))
+  }
 
   useEffect(() => {
     void api<{ id: string; name: string; role: SessionUser['role'] }>('/api/v1/auth/me')
@@ -310,6 +328,15 @@ export default function ScreenshotsPage() {
             hour={hour}
             events={items}
             activity={activity}
+            confirmedHours={
+              userId
+                ? new Set(
+                    [...confirmedHours]
+                      .filter((key) => key.startsWith(`${userId}:${day}:`))
+                      .map((key) => Number(key.split(':').at(-1))),
+                  )
+                : new Set()
+            }
             onMonth={(next) => setMonth(next)}
             onDay={(next) => {
               setDay(next)
@@ -364,7 +391,7 @@ export default function ScreenshotsPage() {
               {canDelete ? (
                 <button
                   type="button"
-                  className="mt-4 rounded-xl border border-rose-200 px-3 py-1.5 text-xs font-semibold text-[var(--sv-danger)] disabled:cursor-not-allowed disabled:opacity-45"
+                  className="mt-4 rounded-xl border border-[#ff4d4f] bg-[#ff4d4f] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:border-[#ff7875] hover:bg-[#ff7875] disabled:cursor-not-allowed disabled:opacity-45"
                   disabled={deleting || loading || !userId || shotCount === 0}
                   onClick={() => void deleteDay()}
                 >
@@ -414,14 +441,40 @@ export default function ScreenshotsPage() {
         ) : null}
 
         <div className="mt-5 space-y-6">
-          {groups.map((group, index) => (
+          {groups.map((group, index) => {
+            const groupHour = Number(group.key.split('-').at(-1))
+            const confirmed = Number.isFinite(groupHour) && isHourConfirmed(groupHour)
+            return (
             <section key={group.key}>
               <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-base font-semibold">{group.label}</h2>
-                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-[#1f8a5b]">
+                  <h2
+                    className={`text-base font-semibold ${
+                      confirmed ? 'text-[#1f8a5b]' : 'text-[#8fceb0]'
+                    }`}
+                  >
+                    {group.label}
+                  </h2>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-xs font-medium ${
+                      confirmed
+                        ? 'bg-emerald-100 text-[#1f8a5b]'
+                        : 'bg-emerald-50 text-[#8fceb0]'
+                    }`}
+                  >
                     {group.shots} screenshot{group.shots === 1 ? '' : 's'}
                   </span>
+                  {Number.isFinite(groupHour) ? (
+                    <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[var(--sv-muted)]">
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5 rounded border-[#c5d6cc] text-[#1f8a5b] accent-[#1f8a5b]"
+                        checked={confirmed}
+                        onChange={() => toggleHourConfirmed(groupHour)}
+                      />
+                      Confirmed
+                    </label>
+                  ) : null}
                 </div>
                 {index === 0 ? (
                   <div className="flex items-center gap-2">
@@ -463,7 +516,8 @@ export default function ScreenshotsPage() {
                 ))}
               </div>
             </section>
-          ))}
+            )
+          })}
         </div>
       </div>
       {open ? (
@@ -777,10 +831,12 @@ function Filter({
 function HourPicker({
   hour,
   events,
+  confirmedHours,
   onHour,
 }: {
   hour: number | null
   events: EventItem[]
+  confirmedHours: Set<number>
   onHour: (hour: number) => void
 }) {
   return (
@@ -789,6 +845,7 @@ function HourPicker({
         {Array.from({ length: 25 }, (_, value) => {
           const coverage = value < 24 ? hourCoverage(events, value) : { count: 0, spans: [] }
           const selected = hour === value
+          const confirmed = confirmedHours.has(value)
           const label = `${value}:00`
           return (
             <button
@@ -798,14 +855,16 @@ function HourPicker({
                 value === 24
                   ? '24:00'
                   : coverage.count > 0
-                    ? `${coverage.label} · ${coverage.count} screenshot${coverage.count === 1 ? '' : 's'}`
+                    ? `${coverage.label} · ${coverage.count} screenshot${coverage.count === 1 ? '' : 's'}${confirmed ? ' · confirmed' : ''}`
                     : `${value}:00 – ${value + 1}:00 · no screenshots`
               }
               aria-pressed={value < 24 ? selected : undefined}
               aria-label={value === 24 ? '24:00' : label}
               className={`flex h-16 flex-col items-center justify-between rounded-xl px-0.5 pt-1.5 pb-1 ${
                 selected
-                  ? 'bg-[#e8f6ef] text-[#1f8a5b] ring-2 ring-[#1f8a5b]'
+                  ? confirmed
+                    ? 'bg-[#e8f6ef] text-[#1f8a5b] ring-2 ring-[#1f8a5b]'
+                    : 'bg-[#eef8f2] text-[#8fceb0] ring-2 ring-[#8fceb0]'
                   : value === 24
                     ? 'cursor-default text-[var(--sv-ink)]'
                     : 'text-[var(--sv-ink)] hover:bg-[#f3f6f4]'
@@ -821,7 +880,7 @@ function HourPicker({
                 {coverage.spans.map((span) => (
                   <span
                     key={`${span.start}-${span.end}`}
-                    className="absolute top-0 h-full bg-[#1f8a5b]"
+                    className={`absolute top-0 h-full ${confirmed ? 'bg-[#1f8a5b]' : 'bg-[#8fceb0]'}`}
                     style={{
                       left: `${(span.start / 60) * 100}%`,
                       width: `${Math.max(((span.end - span.start) / 60) * 100, 2)}%`,
@@ -874,6 +933,7 @@ function MonthStrip({
   hour,
   events,
   activity,
+  confirmedHours,
   onMonth,
   onDay,
   onHour,
@@ -885,6 +945,7 @@ function MonthStrip({
   hour: number | null
   events: EventItem[]
   activity: Map<string, DayActivity>
+  confirmedHours: Set<number>
   onMonth: (month: Date) => void
   onDay: (day: string) => void
   onHour: (hour: number) => void
@@ -957,7 +1018,7 @@ function MonthStrip({
           })}
         </div>
       </div>
-      <HourPicker hour={hour} events={events} onHour={onHour} />
+      <HourPicker hour={hour} events={events} confirmedHours={confirmedHours} onHour={onHour} />
     </div>
   )
 }
@@ -1046,6 +1107,28 @@ function topProgram(events: EventItem[]): string | null {
 
 function programLabel(event: EventItem): string {
   return event.activeApp || event.activeWindow || 'Active program was not recorded'
+}
+
+const CONFIRMED_HOURS_KEY = 'worksphere.screenshotConfirmedHours'
+
+function hourConfirmKey(userId: string, day: string, hour: number): string {
+  return `${userId}:${day}:${hour}`
+}
+
+function loadConfirmedHours(): Set<string> {
+  try {
+    const raw = localStorage.getItem(CONFIRMED_HOURS_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((value): value is string => typeof value === 'string'))
+  } catch {
+    return new Set()
+  }
+}
+
+function saveConfirmedHours(hours: Set<string>): void {
+  localStorage.setItem(CONFIRMED_HOURS_KEY, JSON.stringify([...hours]))
 }
 
 function localDateInput(date = new Date()): string {

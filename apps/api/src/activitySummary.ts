@@ -40,31 +40,17 @@ export function summarizeCaptureActivity(events: ActivityPoint[], timeZone: stri
     .map(([date, list]) => {
       list.sort((left, right) => left.at - right.at)
       const hours = Array.from({ length: 24 }, () => 0)
-      let totalMs = 0
-      let activeMs = 0
+      let trackedMs = 0
       for (let index = 0; index < list.length; index += 1) {
         const item = list[index]!
         const hour = item.hour
         if (hour >= 0 && hour < 24) hours[hour] = (hours[hour] ?? 0) + 1
         const previous = list[index - 1]
-        const gap = previous ? item.at - previous.at : 0
-        const recordedInterval =
-          item.intervalMs != null && item.intervalMs > 0
-            ? Math.min(item.intervalMs, TRACKED_GAP_MS)
-            : 0
-        const interval =
-          recordedInterval > 0 ? recordedInterval : gap > 0 && gap <= TRACKED_GAP_MS ? gap : 0
-        if (interval <= 0) continue
-        totalMs += interval
-        const recordedActive =
-          item.activeMs != null && item.activeMs >= 0 && recordedInterval > 0
-            ? Math.min(item.activeMs, interval)
-            : item.idle
-              ? 0
-              : interval
-        activeMs += recordedActive
+        if (!previous || item.idle || previous.idle) continue
+        const gap = item.at - previous.at
+        if (gap > 0 && gap <= TRACKED_GAP_MS) trackedMs += gap
       }
-      return { date, count: list.length, trackedMs: activeMs, totalMs, activeMs, hours }
+      return { date, count: list.length, trackedMs, totalMs: trackedMs, activeMs: trackedMs, hours }
     })
 }
 

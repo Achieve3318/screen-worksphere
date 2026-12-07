@@ -479,7 +479,6 @@ export default function UsersPage() {
                               notifyStorageChanged()
                               return load()
                             })
-                            .catch((caught: Error) => setError(caught.message))
                         }}
                       >
                         Confirm delete
