@@ -13,7 +13,7 @@
   "scripts": {
     "build:packages": "npm run build -w @screenvault/shared && npm run build -w @screenvault/types && npm run build -w @screenvault/ui",
     "build": "npm run build:packages && npm run build -w @screenvault/api && npm run build -w @screenvault/admin && npm run build -w @screenvault/desktop",
-    "dev": "npm run build:packages && concurrently -n api,admin,desktop -c cyan,green,magenta \"npm run dev -w @screenvault/api\" \"npm run dev -w @screenvault/admin\" \"npm run dev -w @screenvault/desktop\"",
+    "dev": "npm run build:packages && concurrently -n api,admin -c cyan,green,magenta \"npm run dev -w @screenvault/api\" \"npm run dev -w @screenvault/admin\"",
     "dev:api": "npm run build:packages && npm run dev -w @screenvault/api",
     "dev:admin": "npm run dev -w @screenvault/admin",
     "dev:desktop": "npm run build:packages && npm run dev -w @screenvault/desktop",

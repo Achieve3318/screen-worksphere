@@ -7,6 +7,8 @@ export type ActivityPoint = {
   intervalMs?: number | null
 }
 
+export type MinuteSpan = { start: number; end: number }
+
 export type DayActivity = {
   date: string
   count: number
@@ -14,6 +16,8 @@ export type DayActivity = {
   totalMs: number
   activeMs: number
   hours: number[]
+  /** Minute ranges inside each hour that have stored screenshots. */
+  spans?: MinuteSpan[][]
 }
 
 export type MonitoringSpan = { startedAt: Date; trackedMs: number; idleMs: number }

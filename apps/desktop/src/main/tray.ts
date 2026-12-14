@@ -9,7 +9,6 @@ export class TrayController {
     state: DesktopState
     icon: NativeImage
     onOpen: () => void
-    onSignOut?: () => void
   }): void {
     if (!this.tray) {
       this.tray = new Tray(input.icon)
@@ -29,9 +28,6 @@ export class TrayController {
         },
         { type: 'separator' },
         { label: `Open ${brand.productName}`, click: input.onOpen },
-        ...(input.state.signedIn && input.onSignOut
-          ? [{ label: 'Sign out', click: input.onSignOut }]
-          : []),
       ]),
     )
   }

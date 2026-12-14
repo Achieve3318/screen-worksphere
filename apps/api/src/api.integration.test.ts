@@ -407,6 +407,90 @@ describe('api', () => {
     expect(duplicate.statusCode).toBe(409)
   })
 
+  it('registers a desktop user with only a name and enrolls the computer', async () => {
+    const owner = await seedOwner(harness.db, 'named')
+    const joined = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/join',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        name: 'Alex',
+        device: { name: 'Desk', platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(joined.statusCode).toBe(200)
+    const body = joined.json()
+    expect(body.user.name).toBe('Alex')
+    expect(body.user.role).toBe('MEMBER')
+    expect(body.user.organization.id).toBe(owner.organization.id)
+    expect(body.accessToken).toEqual(expect.any(String))
+    expect(body.deviceId).toEqual(expect.any(String))
+    const again = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/join',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        name: 'Alex Renamed',
+        deviceId: body.deviceId,
+        device: { name: 'Desk', platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(again.statusCode).toBe(200)
+    expect(again.json().user.id).toBe(body.user.id)
+    expect(again.json().deviceId).toBe(body.deviceId)
+    expect(again.json().user.name).toBe('Alex')
+    expect(await harness.db.User.countDocuments({ name: 'Alex Renamed' })).toBe(0)
+  })
+
+  it('reuses the registered device name without asking for a name', async () => {
+    await seedOwner(harness.db, 'claim')
+    const computer = `Claim-Desk-${randomUUID().slice(0, 8)}`
+    const joined = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/join',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        name: 'Alex',
+        device: { name: computer, platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(joined.statusCode).toBe(200)
+    const deviceId = joined.json().deviceId as string
+    const claimed = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/claim',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        device: { name: computer.toLowerCase(), platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(claimed.statusCode).toBe(200)
+    expect(claimed.json().user.name).toBe('Alex')
+    expect(claimed.json().user.id).toBe(joined.json().user.id)
+    expect(claimed.json().deviceId).toBe(deviceId)
+    const byId = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/claim',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        deviceId,
+        device: { name: 'Other', platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(byId.statusCode).toBe(200)
+    expect(byId.json().user.name).toBe('Alex')
+    expect(byId.json().deviceId).toBe(deviceId)
+    const missing = await harness.app.inject({
+      method: 'POST',
+      url: '/api/v1/devices/claim',
+      headers: { 'x-screenvault-client': 'desktop' },
+      payload: {
+        device: { name: 'Unknown-PC', platform: 'WINDOWS', osVersion: '11', appVersion: '0.1.0' },
+      },
+    })
+    expect(missing.statusCode).toBe(404)
+  })
+
   it('lets a device accept a screenshot receive request and report progress', async () => {
     const owner = await seedOwner(harness.db, 'receive')
     const member = await harness.db.User.create({

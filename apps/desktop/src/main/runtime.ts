@@ -55,6 +55,11 @@ export class DesktopRuntime {
   private online = true
   private uploadFailed = false
   private revoked = false
+  private registered = false
+  private checkingRegistration = false
+  private claimMiss = false
+  private claimInflight: Promise<void> | null = null
+  private syncChain: Promise<void> = Promise.resolve()
   private locked = false
   private message: string | null = null
   private workNote = ''
@@ -78,6 +83,10 @@ export class DesktopRuntime {
   private socket: WebSocket | null = null
   private socketStop = true
   private socketRetry: NodeJS.Timeout | null = null
+  private presence: WebSocket | null = null
+  private presenceStop = true
+  private presenceRetry: NodeJS.Timeout | null = null
+  private lookupRetry: NodeJS.Timeout | null = null
   private readonly handledReceiveIds = new Set<string>()
   private dailySubmitted = false
   private weeklySubmitted = false
@@ -119,26 +128,157 @@ export class DesktopRuntime {
       if (this.monitoring && !this.segmentStartedAt) this.segmentStartedAt = Date.now()
       this.publish()
     })
-    const device = await this.readJson<{ deviceId: string; deviceName: string }>(this.devicePath)
-    if (device && (await this.readRefreshToken())) {
-      try {
-        await this.refreshSession()
-        await this.reportPreviousExit()
-        await this.markRunning()
-        await this.syncPolicy()
-        await this.syncSessions()
-        await this.enablePersistentSession()
-        await this.resumeMonitoring()
-      } catch (error) {
-        this.message = error instanceof Error ? error.message : 'Sign-in could not be restored.'
-      }
-    }
+    await this.ensureKey()
+    await this.ensureLocalDevice()
+    const hasToken = Boolean(await this.readRefreshToken())
+    this.registered = hasToken || Boolean(this.profile?.userName)
+    this.checkingRegistration = false
+    await this.markRunning()
+    this.online = false
+    await this.start()
     this.hooks.push(setInterval(() => void this.periodic(), 60_000))
-    if (this.accessToken) this.connectRealtime()
+    this.connectPresence()
     this.publish()
   }
 
+  /** The presence socket is the signal that the server is reachable. */
+  private connectPresence(): void {
+    this.presenceStop = false
+    this.openPresence()
+  }
+
+  private disconnectPresence(): void {
+    this.presenceStop = true
+    if (this.presenceRetry) {
+      clearTimeout(this.presenceRetry)
+      this.presenceRetry = null
+    }
+    const socket = this.presence
+    this.presence = null
+    socket?.close()
+    if (this.lookupRetry) {
+      clearTimeout(this.lookupRetry)
+      this.lookupRetry = null
+    }
+    this.online = false
+  }
+
+  private schedulePresenceRetry(): void {
+    if (this.presenceStop || this.revoked) return
+    this.presenceRetry = setTimeout(() => this.openPresence(), 3_000)
+  }
+
+  private openPresence(): void {
+    if (this.presenceStop || this.revoked || !isTrustedApiUrl(this.settings.apiUrl)) return
+    if (this.presenceRetry) {
+      clearTimeout(this.presenceRetry)
+      this.presenceRetry = null
+    }
+    if (this.presence) {
+      const previous = this.presence
+      this.presence = null
+      previous.close()
+    }
+    const base = new URL(this.settings.apiUrl)
+    const wsUrl = new URL('/api/v1/ws/online', base)
+    wsUrl.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
+    let socket: WebSocket
+    try {
+      socket = new WebSocket(wsUrl)
+    } catch {
+      this.schedulePresenceRetry()
+      return
+    }
+    this.presence = socket
+    socket.addEventListener('open', () => {
+      if (this.presence !== socket) return
+      this.online = true
+      this.claimMiss = false
+      this.publish()
+      this.enqueueServerSync()
+    })
+    socket.addEventListener('close', () => {
+      if (this.presence !== socket) return
+      this.presence = null
+      this.online = false
+      this.checkingRegistration = false
+      if (this.lookupRetry) {
+        clearTimeout(this.lookupRetry)
+        this.lookupRetry = null
+      }
+      this.publish()
+      this.schedulePresenceRetry()
+    })
+    socket.addEventListener('error', () => {
+      // The close handler reconnects.
+    })
+    socket.addEventListener('message', (event) => {
+      let message: { type?: string } | null = null
+      try {
+        message = JSON.parse(String(event.data)) as { type?: string }
+      } catch {
+        return
+      }
+      if (message?.type === 'ping' && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'pong' }))
+      }
+    })
+  }
+
+  private scheduleLookupRetry(): void {
+    if (this.lookupRetry || !this.online || this.revoked || this.claimMiss || this.accessToken) return
+    this.lookupRetry = setTimeout(() => {
+      this.lookupRetry = null
+      if (this.online && !this.accessToken && !this.claimMiss) this.enqueueServerSync()
+    }, 3_000)
+  }
+
+  private enqueueServerSync(): void {
+    this.syncChain = this.syncChain.then(() => this.performServerSync()).catch(() => undefined)
+  }
+
+  /** After the socket opens, bind this computer or ask for a name. */
+  private async performServerSync(): Promise<void> {
+    if (!this.online || this.revoked) {
+      this.checkingRegistration = false
+      this.publish()
+      return
+    }
+    const alreadyKnown = this.registered && Boolean(this.profile?.userName)
+    this.checkingRegistration = !alreadyKnown
+    if (this.checkingRegistration) this.publish()
+    try {
+      if (await this.readRefreshToken()) {
+        try {
+          await this.refreshSession()
+          await this.reportPreviousExit()
+          await this.syncPolicy()
+          await this.syncSessions()
+          await this.enablePersistentSession()
+          this.connectRealtime()
+        } catch (error) {
+          if (this.revoked) {
+            this.message = error instanceof Error ? error.message : 'This device was revoked.'
+            this.checkingRegistration = false
+            this.publish()
+            return
+          }
+          if (!(await this.readRefreshToken()) && !this.profile?.userName) this.registered = false
+        }
+      }
+      if (!this.online || this.revoked) {
+        this.checkingRegistration = false
+        return
+      }
+      if (!this.accessToken) await this.claimExisting()
+      else this.checkingRegistration = false
+    } finally {
+      this.publish()
+    }
+  }
+
   shutdown(): void {
+    this.disconnectPresence()
     this.disconnectRealtime()
     this.stopTimers()
     for (const timer of this.hooks) clearInterval(timer)
@@ -164,6 +304,8 @@ export class DesktopRuntime {
     const live = this.openSegmentSplit()
     return {
       signedIn: Boolean(this.profile && this.accessToken),
+      registered: this.registered,
+      checkingRegistration: this.checkingRegistration,
       userName: this.profile?.userName ?? null,
       userEmail: this.profile?.userEmail ?? null,
       userRole: this.profile?.userRole ?? null,
@@ -212,127 +354,9 @@ export class DesktopRuntime {
     }
   }
 
-  async listTeams(): Promise<{ id: string; name: string; organizationName: string }[]> {
-    if (!isTrustedApiUrl(this.settings.apiUrl)) {
-      throw new Error(
-        'The server address must use HTTPS, except on localhost or a private network.',
-      )
-    }
-    const response = await this.request('/api/v1/auth/teams', { anonymous: true })
-    const body = (await response.json().catch(() => null)) as {
-      items?: { id: string; name: string; organizationName: string }[]
-    }
-    if (!response.ok) throw await errorFrom(response, body)
-    return body?.items ?? []
-  }
-
-  async register(name: string, email: string, password: string, teamId: string): Promise<void> {
-    if (!isTrustedApiUrl(this.settings.apiUrl)) {
-      throw new Error(
-        'The server address must use HTTPS, except on localhost or a private network.',
-      )
-    }
-    const response = await this.request('/api/v1/auth/register', {
-      method: 'POST',
-      json: { name, email, password, teamId },
-      anonymous: true,
-    })
-    const body = (await response.json().catch(() => null)) as unknown
-    if (!response.ok) throw await errorFrom(response, body)
-    await this.login(email, password)
-  }
-
-  async login(email: string, password: string): Promise<void> {
-    if (!isTrustedApiUrl(this.settings.apiUrl)) {
-      throw new Error(
-        'The server address must use HTTPS, except on localhost or a private network.',
-      )
-    }
-    const device = await this.readJson<{ deviceId: string; deviceName: string }>(this.devicePath)
-    const response = await this.request('/api/v1/devices/enroll', {
-      method: 'POST',
-      json: {
-        email,
-        password,
-        deviceId: device?.deviceId,
-        device: {
-          name: device?.deviceName || hostname(),
-          platform: currentPlatform(),
-          osVersion: release(),
-          appVersion,
-        },
-      },
-      anonymous: true,
-    })
-    const body = (await response.json()) as {
-      accessToken: string
-      refreshToken: string
-      deviceId: string
-      user: { name: string; email: string; role: string; organization: { name: string } }
-    }
-    if (!response.ok) throw await errorFrom(response, body)
-    await this.writeRefreshToken(body.refreshToken)
-    await writeFile(
-      this.devicePath,
-      JSON.stringify({ deviceId: body.deviceId, deviceName: device?.deviceName || hostname() }),
-    )
-    this.accessToken = body.accessToken
-    this.profile = {
-      userName: body.user.name,
-      userEmail: body.user.email,
-      userRole: body.user.role,
-      organizationName: body.user.organization.name,
-      deviceId: body.deviceId,
-      deviceName: device?.deviceName || hostname(),
-    }
-    this.revoked = false
-    this.message = null
-    await this.ensureKey()
-    await this.forgetOtherAccounts()
-    this.noteMissingFiles()
-    await this.syncPolicy()
-    await this.enablePersistentSession()
-    await this.reportPreviousExit()
-    await this.markRunning()
-    await this.resumeMonitoring()
-    this.connectRealtime()
-    this.publish()
-  }
-
-  async logout(): Promise<void> {
-    this.stop()
-    this.disconnectRealtime()
-    const refresh = await this.readRefreshToken()
-    if (refresh) {
-      await this.request('/api/v1/auth/logout', {
-        method: 'POST',
-        json: { refreshToken: refresh },
-        anonymous: true,
-      }).catch(() => undefined)
-    }
-    await rm(this.refreshPath, { force: true })
-    this.accessToken = null
-    this.profile = null
-    this.policy = null
-    this.message = null
-    this.reportFieldsKey = ''
-    this.weeklyNoticeKey = ''
-    this.lastDailyNotice = 0
-    this.dailySubmitted = false
-    this.weeklySubmitted = false
-    this.dailyConfirmed = false
-    this.weeklyConfirmed = false
-    this.dailyAnswers = []
-    this.weeklyAnswers = []
-    this.handledReceiveIds.clear()
-    this.publish()
-  }
-
   async start(): Promise<void> {
-    if (!this.profile || !this.accessToken) throw new Error('Sign in before monitoring.')
-    if (this.revoked) throw new Error('This device was revoked and needs reauthorization.')
-    if (!this.policy?.captureEnabled)
-      throw new Error('Screenshot capture is disabled by your organization.')
+    if (this.revoked) return
+    if (this.policy && !this.policy.captureEnabled) return
     if (this.monitoring) return
     this.monitoring = true
     this.sessionId = randomUUID()
@@ -342,6 +366,159 @@ export class DesktopRuntime {
     this.message = 'Screenshot monitoring is on.'
     this.scheduleCapture()
     this.publish()
+  }
+
+  async join(name: string): Promise<void> {
+    const trimmed = name.trim()
+    if (!trimmed) throw new Error('Enter your name.')
+    if (!isTrustedApiUrl(this.settings.apiUrl)) {
+      throw new Error(
+        'The server address must use HTTPS, except on localhost or a private network.',
+      )
+    }
+    const response = await this.request('/api/v1/devices/join', {
+      method: 'POST',
+      anonymous: true,
+      json: {
+        name: trimmed,
+        deviceId: this.profile?.deviceId,
+        device: {
+          name: this.profile?.deviceName || hostname(),
+          platform: currentPlatform(),
+          osVersion: release(),
+          appVersion,
+        },
+      },
+    })
+    const body = (await response.json().catch(() => null)) as {
+      accessToken?: string
+      refreshToken?: string
+      deviceId?: string
+      user?: { name: string; email: string; role: string; organization: { name: string } }
+    }
+    if (!response.ok || !body?.accessToken || !body.refreshToken || !body.deviceId || !body.user) {
+      throw await errorFrom(response, body)
+    }
+    await this.acceptSession({
+      accessToken: body.accessToken,
+      refreshToken: body.refreshToken,
+      deviceId: body.deviceId,
+      user: body.user,
+    })
+  }
+
+  /** Bind this computer to a device the server already has, and keep that person's name. */
+  private claimExisting(): Promise<void> {
+    if (this.claimInflight) return this.claimInflight
+    this.claimInflight = this.performClaim().finally(() => {
+      this.claimInflight = null
+    })
+    return this.claimInflight
+  }
+
+  private async performClaim(): Promise<void> {
+    try {
+      if (!this.online || this.revoked || this.claimMiss || this.accessToken) {
+        this.checkingRegistration = false
+        return
+      }
+      if (!isTrustedApiUrl(this.settings.apiUrl)) {
+        this.claimMiss = true
+        this.checkingRegistration = false
+        return
+      }
+      const response = await this.request('/api/v1/devices/claim', {
+        method: 'POST',
+        anonymous: true,
+        json: {
+          deviceId: this.profile?.deviceId,
+          device: {
+            name: this.profile?.deviceName || hostname(),
+            platform: currentPlatform(),
+            osVersion: release(),
+            appVersion,
+          },
+        },
+      })
+      const body = (await response.json().catch(() => null)) as {
+        accessToken?: string
+        refreshToken?: string
+        deviceId?: string
+        error?: { code?: string; message?: string }
+        user?: { name: string; email: string; role: string; organization: { name: string } }
+      } | null
+      if (response.status === 404 && body?.error?.code === errorCodes.NOT_FOUND) {
+        this.claimMiss = true
+        this.checkingRegistration = false
+        if (!this.accessToken) {
+          this.registered = false
+          if (this.profile) {
+            this.profile = { ...this.profile, userName: '', userEmail: '' }
+            await this.writeDeviceFile()
+          }
+        }
+        return
+      }
+      if (response.status === 403 && body?.error?.code === errorCodes.DEVICE_REVOKED) {
+        this.revoked = true
+        this.checkingRegistration = false
+        this.stop()
+        this.message = body.error.message || 'This device was revoked.'
+        return
+      }
+      if (
+        !response.ok ||
+        !body?.accessToken ||
+        !body.refreshToken ||
+        !body.deviceId ||
+        !body.user
+      ) {
+        this.checkingRegistration = !this.registered
+        this.scheduleLookupRetry()
+        return
+      }
+      await this.acceptSession({
+        accessToken: body.accessToken,
+        refreshToken: body.refreshToken,
+        deviceId: body.deviceId,
+        user: body.user,
+      })
+    } catch {
+      this.checkingRegistration = !this.registered
+      this.scheduleLookupRetry()
+    } finally {
+      this.publish()
+    }
+  }
+
+  private async acceptSession(body: {
+    accessToken: string
+    refreshToken: string
+    deviceId: string
+    user: { name: string; email: string; role: string; organization: { name: string } }
+  }): Promise<void> {
+    const previousId = this.profile?.deviceId
+    await this.writeRefreshToken(body.refreshToken)
+    this.accessToken = body.accessToken
+    this.profile = {
+      userName: body.user.name,
+      userEmail: body.user.email,
+      userRole: body.user.role,
+      organizationName: body.user.organization.name,
+      deviceId: body.deviceId,
+      deviceName: this.profile?.deviceName || hostname(),
+    }
+    if (previousId && previousId !== body.deviceId) this.queue.adoptDevice(body.deviceId)
+    await this.writeDeviceFile()
+    this.registered = true
+    this.checkingRegistration = false
+    this.revoked = false
+    this.claimMiss = false
+    this.message = null
+    await this.syncPolicy().catch(() => undefined)
+    this.connectRealtime()
+    this.publish()
+    if (this.queue.pendingSummary().count > 0) void this.upload(false)
   }
 
   stop(): void {
@@ -636,16 +813,6 @@ export class DesktopRuntime {
     }
     await writeFile(this.settingsPath, JSON.stringify(this.settings, null, 2), { mode: 0o600 })
     app.setLoginItemSettings({ openAtLogin: true })
-  }
-
-  private async resumeMonitoring(): Promise<void> {
-    if (!this.policy?.captureEnabled || this.revoked || this.monitoring) return
-    try {
-      await this.start()
-    } catch (error) {
-      this.message =
-        error instanceof Error ? error.message : 'Screenshot monitoring could not start.'
-    }
   }
 
   private async followPendingReceiveUpload(): Promise<void> {
@@ -982,7 +1149,6 @@ export class DesktopRuntime {
     this.socket = null
     if (socket && socket.readyState === WebSocket.OPEN) socket.close()
     else if (socket) socket.close()
-    this.online = false
   }
 
   private openRealtime(): void {
@@ -1004,14 +1170,12 @@ export class DesktopRuntime {
     this.socket = socket
     socket.addEventListener('open', () => {
       if (this.socket !== socket) return
-      this.online = true
       this.publish()
       void this.watchReceive()
     })
     socket.addEventListener('close', () => {
       if (this.socket !== socket) return
       this.socket = null
-      this.online = false
       this.publish()
       if (!this.socketStop && this.accessToken && !this.revoked) {
         this.socketRetry = setTimeout(() => this.openRealtime(), 3_000)
@@ -1158,25 +1322,32 @@ export class DesktopRuntime {
     }
     this.accessToken = body.accessToken
     await this.writeRefreshToken(body.refreshToken)
-    if (!this.profile) {
-      const me = await this.request('/api/v1/auth/me')
-      const profile = (await me.json()) as {
-        name: string
-        email: string
-        role: string
-        organization: { name: string }
-        device: { id: string; name: string } | null
+    if (!this.profile?.userEmail) {
+      try {
+        const me = await this.request('/api/v1/auth/me')
+        if (me.ok) {
+          const profile = (await me.json()) as {
+            name: string
+            email: string
+            role: string
+            organization: { name: string }
+            device: { id: string; name: string } | null
+          }
+          this.profile = {
+            userName: profile.name,
+            userEmail: profile.email,
+            userRole: profile.role,
+            organizationName: profile.organization.name,
+            deviceId: profile.device?.id || this.profile?.deviceId || '',
+            deviceName: profile.device?.name || this.profile?.deviceName || hostname(),
+          }
+          await this.writeDeviceFile()
+          await this.forgetOtherAccounts()
+          this.noteMissingFiles()
+        }
+      } catch {
+        // The local device identity is enough to keep capturing.
       }
-      this.profile = {
-        userName: profile.name,
-        userEmail: profile.email,
-        userRole: profile.role,
-        organizationName: profile.organization.name,
-        deviceId: profile.device?.id ?? '',
-        deviceName: profile.device?.name ?? hostname(),
-      }
-      await this.forgetOtherAccounts()
-      this.noteMissingFiles()
     }
     if (!this.socketStop) this.openRealtime()
   }
@@ -1233,6 +1404,44 @@ export class DesktopRuntime {
     }
     const encoded = safeStorage.decryptString(encrypted)
     return Buffer.from(encoded, 'base64')
+  }
+
+  private async ensureLocalDevice(): Promise<void> {
+    const existing = await this.readJson<{
+      deviceId?: string
+      deviceName?: string
+      userName?: string
+    }>(this.devicePath)
+    const deviceId = existing?.deviceId || randomUUID()
+    const deviceName = existing?.deviceName || hostname()
+    const userName = existing?.userName?.trim() || ''
+    if (!existing?.deviceId) {
+      await writeFile(this.devicePath, JSON.stringify({ deviceId, deviceName }), { mode: 0o600 })
+    }
+    if (!this.profile) {
+      this.profile = {
+        userName,
+        userEmail: '',
+        userRole: '',
+        organizationName: '',
+        deviceId,
+        deviceName,
+      }
+    }
+  }
+
+  private async writeDeviceFile(): Promise<void> {
+    if (!this.profile?.deviceId) return
+    const userName = this.profile.userEmail ? this.profile.userName.trim() : ''
+    await writeFile(
+      this.devicePath,
+      JSON.stringify({
+        deviceId: this.profile.deviceId,
+        deviceName: this.profile.deviceName || hostname(),
+        ...(userName ? { userName } : {}),
+      }),
+      { mode: 0o600 },
+    )
   }
 
   private async ensureKey(): Promise<void> {

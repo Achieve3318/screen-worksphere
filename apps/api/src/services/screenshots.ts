@@ -15,7 +15,12 @@ import { writeAudit } from '../auditLog.js'
 import type { AuthContext } from '../context.js'
 import { ApiError, notFound } from '../errors.js'
 import { assertImageMatches, createThumbnail } from '../images.js'
-import { originalObjectKey, thumbnailObjectKey, type ScreenshotStorage } from '../storage.js'
+import {
+  allocateUserImageKey,
+  sanitizeUserFolder,
+  thumbnailKeyFor,
+  type ScreenshotStorage,
+} from '../storage.js'
 
 type RequestMeta = { ipAddress: string | null; userAgent: string | null }
 
@@ -200,6 +205,50 @@ function isDuplicateKey(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 11000
 }
 
+async function folderForUser(db: Db, userId: string): Promise<string> {
+  const user = await db.User.findById(userId).select('name organizationId').lean()
+  const folder = sanitizeUserFolder(user?.name ?? 'Unknown')
+  if (!user) return folder
+  const sameName = await db.User.countDocuments({
+    organizationId: user.organizationId,
+    name: user.name,
+  })
+  if (sameName > 1) return sanitizeUserFolder(`${folder}-${userId.slice(0, 8)}`)
+  return folder
+}
+
+async function allocateStoredImageKey(
+  db: Db,
+  storage: ScreenshotStorage,
+  shot: { userId: string; captureEventId: string; capturedAt: Date; displayIndex: number },
+  contentType: string,
+): Promise<string> {
+  const [folder, event] = await Promise.all([
+    folderForUser(db, shot.userId),
+    db.CaptureEvent.findById(shot.captureEventId).select('timezone').lean(),
+  ])
+  const taken = new Set<string>()
+  let key = allocateUserImageKey({
+    folder,
+    capturedAt: shot.capturedAt,
+    timeZone: event?.timezone || 'UTC',
+    displayIndex: shot.displayIndex,
+    contentType,
+    taken,
+  })
+  while (await storage.exists(key)) {
+    key = allocateUserImageKey({
+      folder,
+      capturedAt: shot.capturedAt,
+      timeZone: event?.timezone || 'UTC',
+      displayIndex: shot.displayIndex,
+      contentType,
+      taken,
+    })
+  }
+  return key
+}
+
 export async function putScreenshotContent(
   db: Db,
   storage: ScreenshotStorage,
@@ -240,7 +289,7 @@ export async function putScreenshotContent(
   }
   if (shot.status === 'STORED') return { status: 'already_stored' as const }
   await assertImageMatches(body, contentType)
-  const key = originalObjectKey(auth.organizationId, shot._id)
+  const key = await allocateStoredImageKey(db, storage, shot, contentType)
   await storage.put(key, body, contentType)
   await db.Screenshot.findByIdAndUpdate(shot._id, {
     $set: { storageKey: key, fileSize: body.length },
@@ -275,7 +324,7 @@ export async function completeScreenshot(
     )
   }
   const thumb = await createThumbnail(stored.body)
-  const thumbKey = thumbnailObjectKey(auth.organizationId, shot._id)
+  const thumbKey = thumbnailKeyFor(shot.storageKey)
   await storage.put(thumbKey, thumb, 'image/webp')
   const updated = await db.Screenshot.updateMany(
     { _id: shot._id, status: 'AWAITING_UPLOAD' },
@@ -351,47 +400,61 @@ export async function listCaptureEvents(
     deviceId?: string
     teamId?: string
     display?: string
+    order?: 'asc' | 'desc'
   },
 ) {
   const cursor = query.cursor ? decodeCursor(query.cursor) : null
+  const order = query.order === 'asc' ? 'asc' : 'desc'
   const userIds = await scopedUserIds(db, auth, query)
   if (userIds === 'none') return { items: [], nextCursor: null }
 
-  const shotFilter: Record<string, unknown> = {
-    organizationId: auth.organizationId,
-    status: 'STORED',
-  }
-  if (query.display) {
-    const escaped = query.display.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    shotFilter.$or = [
-      { displayId: query.display },
-      { displayName: { $regex: new RegExp(`^${escaped}$`, 'i') } },
-    ]
-  }
-  const eventIds = await db.Screenshot.distinct('captureEventId', shotFilter)
-  if (eventIds.length === 0) return { items: [], nextCursor: null }
-
   const filter: Record<string, unknown> = {
     organizationId: auth.organizationId,
-    _id: { $in: eventIds },
+    screenshotsRemovedAt: null,
   }
   if (userIds) filter.userId = { $in: userIds }
   if (query.deviceId) filter.deviceId = query.deviceId
-  if (query.from || query.to) {
-    filter.capturedAt = {
-      ...(query.from ? { $gte: new Date(query.from) } : {}),
-      ...(query.to ? { $lte: new Date(query.to) } : {}),
+  const capturedAt: Record<string, Date> = {}
+  if (query.from) capturedAt.$gte = new Date(query.from)
+  if (query.to) capturedAt.$lte = new Date(query.to)
+  if (Object.keys(capturedAt).length > 0) filter.capturedAt = capturedAt
+  if (query.display) {
+    const escaped = query.display.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const shotFilter: Record<string, unknown> = {
+      organizationId: auth.organizationId,
+      status: 'STORED',
+      $or: [
+        { displayId: query.display },
+        { displayName: { $regex: new RegExp(`^${escaped}$`, 'i') } },
+      ],
     }
+    if (userIds) shotFilter.userId = { $in: userIds }
+    if (query.deviceId) shotFilter.deviceId = query.deviceId
+    if (Object.keys(capturedAt).length > 0) shotFilter.capturedAt = capturedAt
+    const eventIds = await db.Screenshot.distinct('captureEventId', shotFilter)
+    if (eventIds.length === 0) return { items: [], nextCursor: null }
+    filter._id = { $in: eventIds }
   }
   if (cursor) {
-    filter.$or = [
-      { capturedAt: { $lt: cursor.capturedAt } },
-      { capturedAt: cursor.capturedAt, _id: { $lt: cursor.id } },
+    filter.$and = [
+      order === 'asc'
+        ? {
+            $or: [
+              { capturedAt: { $gt: cursor.capturedAt } },
+              { capturedAt: cursor.capturedAt, _id: { $gt: cursor.id } },
+            ],
+          }
+        : {
+            $or: [
+              { capturedAt: { $lt: cursor.capturedAt } },
+              { capturedAt: cursor.capturedAt, _id: { $lt: cursor.id } },
+            ],
+          },
     ]
   }
 
   const events = await db.CaptureEvent.find(filter)
-    .sort({ capturedAt: -1, _id: -1 })
+    .sort(order === 'asc' ? { capturedAt: 1, _id: 1 } : { capturedAt: -1, _id: -1 })
     .limit(query.limit + 1)
     .lean()
   const page = events.slice(0, query.limit)
@@ -434,38 +497,44 @@ export async function listCaptureEvents(
     shotsByEvent.set(shot.captureEventId, list)
   }
   return {
-    items: page.map((event) => ({
-      id: event._id,
-      capturedAt: event.capturedAt,
-      timezone: event.timezone,
-      workNote: event.workNote,
-      activeApp: event.activeApp,
-      activeWindow: event.activeWindow,
-      idle: event.idle,
-      activeMs: event.activeMs ?? null,
-      intervalMs: event.intervalMs ?? null,
-      user: userById.get(event.userId) ?? { id: event.userId, name: '' },
-      device: deviceById.get(event.deviceId) ?? {
-        id: event.deviceId,
-        name: '',
-        platform: 'UNKNOWN',
-      },
-      screenshots: (shotsByEvent.get(event._id) ?? []).map((shot) => ({
-        id: shot._id,
-        displayId: shot.displayId,
-        displayIndex: shot.displayIndex,
-        displayName: shot.displayName,
-        width: shot.width,
-        height: shot.height,
-        originalWidth: shot.originalWidth,
-        originalHeight: shot.originalHeight,
-        fileSize: shot.fileSize,
-        contentType: shot.contentType,
-        capturedAt: shot.capturedAt,
-        contentPath: `/api/v1/screenshots/${shot._id}/content?variant=full`,
-        thumbnailPath: `/api/v1/screenshots/${shot._id}/content?variant=thumbnail`,
-      })),
-    })),
+    items: page.flatMap((event) => {
+      const shots = shotsByEvent.get(event._id) ?? []
+      if (shots.length === 0) return []
+      return [
+        {
+          id: event._id,
+          capturedAt: event.capturedAt,
+          timezone: event.timezone,
+          workNote: event.workNote,
+          activeApp: event.activeApp,
+          activeWindow: event.activeWindow,
+          idle: event.idle,
+          activeMs: event.activeMs ?? null,
+          intervalMs: event.intervalMs ?? null,
+          user: userById.get(event.userId) ?? { id: event.userId, name: '' },
+          device: deviceById.get(event.deviceId) ?? {
+            id: event.deviceId,
+            name: '',
+            platform: 'UNKNOWN',
+          },
+          screenshots: shots.map((shot) => ({
+            id: shot._id,
+            displayId: shot.displayId,
+            displayIndex: shot.displayIndex,
+            displayName: shot.displayName,
+            width: shot.width,
+            height: shot.height,
+            originalWidth: shot.originalWidth,
+            originalHeight: shot.originalHeight,
+            fileSize: shot.fileSize,
+            contentType: shot.contentType,
+            capturedAt: shot.capturedAt,
+            contentPath: `/api/v1/screenshots/${shot._id}/content?variant=full`,
+            thumbnailPath: `/api/v1/screenshots/${shot._id}/content?variant=thumbnail`,
+          })),
+        },
+      ]
+    }),
     nextCursor:
       events.length > query.limit && last ? encodeCursor(last.capturedAt, last._id) : null,
   }
@@ -657,7 +726,7 @@ export async function readScreenshotContent(
     if (!original) throw notFound()
     try {
       const thumb = await createThumbnail(original.body)
-      const thumbKey = thumbnailObjectKey(shot.organizationId, shot._id)
+      const thumbKey = thumbnailKeyFor(shot.storageKey)
       await storage.put(thumbKey, thumb, 'image/webp')
       await db.Screenshot.findByIdAndUpdate(shot._id, {
         $set: { thumbnailStorageKey: thumbKey },
@@ -1036,6 +1105,7 @@ function applyScreenshotCounts(
       { ...day, count: 0, hours: Array.from({ length: 24 }, () => 0) },
     ]),
   )
+  const minutesByDate = new Map<string, Set<number>[]>()
   for (const shot of shots) {
     const date = localDateKey(shot.capturedAt, timeZone)
     const hour = localHourInZone(shot.capturedAt, timeZone)
@@ -1048,10 +1118,31 @@ function applyScreenshotCounts(
       hours: Array.from({ length: 24 }, () => 0),
     }
     existing.count += 1
-    if (hour >= 0 && hour < 24) existing.hours[hour] = (existing.hours[hour] ?? 0) + 1
+    if (hour >= 0 && hour < 24) {
+      existing.hours[hour] = (existing.hours[hour] ?? 0) + 1
+      const minutes = minutesByDate.get(date) ?? Array.from({ length: 24 }, () => new Set<number>())
+      minutes[hour]!.add(localMinuteInZone(shot.capturedAt, timeZone))
+      minutesByDate.set(date, minutes)
+    }
     byDate.set(date, existing)
   }
+  for (const [date, day] of byDate) {
+    const minutes = minutesByDate.get(date)
+    day.spans = Array.from({ length: 24 }, (_, hour) => mergeMinuteSpans(minutes?.[hour]))
+  }
   return [...byDate.values()].sort((left, right) => left.date.localeCompare(right.date))
+}
+
+function mergeMinuteSpans(minutes: Set<number> | undefined): { start: number; end: number }[] {
+  if (!minutes || minutes.size === 0) return []
+  const spans: { start: number; end: number }[] = []
+  for (const minute of [...minutes].sort((left, right) => left - right)) {
+    if (minute < 0 || minute > 59) continue
+    const current = spans.at(-1)
+    if (current && minute <= current.end) current.end = Math.max(current.end, minute + 1)
+    else spans.push({ start: minute, end: minute + 1 })
+  }
+  return spans
 }
 
 function hourLabel(hour: number): string {
@@ -1067,6 +1158,16 @@ function safeTimeZone(timeZone: string): string {
   } catch {
     return 'UTC'
   }
+}
+
+function localMinuteInZone(date: Date, timeZone: string): number {
+  const part = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    minute: '2-digit',
+  })
+    .formatToParts(date)
+    .find((item) => item.type === 'minute')
+  return Number(part?.value ?? '0')
 }
 
 function localHourInZone(date: Date, timeZone: string): number {
@@ -1087,6 +1188,119 @@ function userVisibilityWhere(auth: AuthContext): {
 } {
   if (!auth.visibleUserIds) return { organizationId: auth.organizationId }
   return { organizationId: auth.organizationId, _id: { $in: auth.visibleUserIds } }
+}
+
+export async function relocateStoredScreenshots(
+  db: Db,
+  storage: ScreenshotStorage,
+  log: (message: string) => void = () => undefined,
+): Promise<{ moved: number; missing: number }> {
+  const shots = await db.Screenshot.find({ status: 'STORED', storageKey: { $type: 'string' } })
+    .select(
+      '_id userId captureEventId capturedAt displayIndex contentType storageKey thumbnailStorageKey',
+    )
+    .lean()
+  const pending = shots.filter((shot) => shot.storageKey && !shot.storageKey.startsWith('users/'))
+  if (pending.length === 0) return { moved: 0, missing: 0 }
+
+  const users = await db.User.find({ _id: { $in: [...new Set(pending.map((shot) => shot.userId))] } })
+    .select('name organizationId')
+    .lean()
+  const nameCount = new Map<string, number>()
+  for (const user of users) {
+    const label = `${user.organizationId}:${user.name}`
+    nameCount.set(label, (nameCount.get(label) ?? 0) + 1)
+  }
+  const folders = new Map<string, string>()
+  for (const user of users) {
+    const folder = sanitizeUserFolder(user.name)
+    const shared = (nameCount.get(`${user.organizationId}:${user.name}`) ?? 0) > 1
+    folders.set(user._id, shared ? sanitizeUserFolder(`${folder}-${user._id.slice(0, 8)}`) : folder)
+  }
+  const events = await db.CaptureEvent.find({
+    _id: { $in: [...new Set(pending.map((shot) => shot.captureEventId))] },
+  })
+    .select('timezone')
+    .lean()
+  const zones = new Map(events.map((event) => [event._id, event.timezone]))
+  const taken = new Set<string>()
+  const placed = await db.Screenshot.find({ storageKey: /^users\// }).select('storageKey').lean()
+  for (const row of placed) {
+    if (row.storageKey) taken.add(row.storageKey)
+  }
+
+  pending.sort(
+    (left, right) =>
+      left.capturedAt.getTime() - right.capturedAt.getTime() ||
+      left.displayIndex - right.displayIndex ||
+      left._id.localeCompare(right._id),
+  )
+
+  let moved = 0
+  let missing = 0
+  const updates: { id: string; storageKey: string; thumbnailStorageKey: string | null }[] = []
+  for (const shot of pending) {
+    if (!shot.storageKey) continue
+    const key = allocateUserImageKey({
+      folder: folders.get(shot.userId) ?? 'Unknown',
+      capturedAt: shot.capturedAt,
+      timeZone: zones.get(shot.captureEventId) || 'UTC',
+      displayIndex: shot.displayIndex,
+      contentType: shot.contentType,
+      taken,
+    })
+    const thumbKey = shot.thumbnailStorageKey ? thumbnailKeyFor(key) : null
+    if (await storage.exists(shot.storageKey)) await moveStoredObject(storage, shot.storageKey, key)
+    else if (!(await storage.exists(key))) {
+      missing += 1
+      continue
+    }
+    if (shot.thumbnailStorageKey && thumbKey) {
+      await moveStoredObject(storage, shot.thumbnailStorageKey, thumbKey)
+    }
+    updates.push({ id: shot._id, storageKey: key, thumbnailStorageKey: thumbKey })
+    moved += 1
+    if (updates.length >= 200) {
+      await writeScreenshotLocations(db, updates.splice(0, updates.length))
+      log(`Moved ${moved} screenshots into user folders`)
+    }
+  }
+  if (updates.length) await writeScreenshotLocations(db, updates)
+  log(`Moved ${moved} screenshots into user folders`)
+  return { moved, missing }
+}
+
+async function moveStoredObject(
+  storage: ScreenshotStorage,
+  from: string,
+  to: string,
+): Promise<void> {
+  if (from === to || !(await storage.exists(from))) return
+  if (await storage.exists(to)) {
+    await storage.delete(from)
+    return
+  }
+  await storage.rename(from, to)
+}
+
+async function writeScreenshotLocations(
+  db: Db,
+  updates: { id: string; storageKey: string; thumbnailStorageKey: string | null }[],
+): Promise<void> {
+  await db.Screenshot.bulkWrite(
+    updates.map((update) => ({
+      updateOne: {
+        filter: { _id: update.id },
+        update: {
+          $set: {
+            storageKey: update.storageKey,
+            thumbnailStorageKey: update.thumbnailStorageKey,
+          },
+        },
+      },
+    })),
+    { ordered: false },
+  )
 }
 
 export async function runRetention(db: Db, storage: ScreenshotStorage, now = new Date()) {

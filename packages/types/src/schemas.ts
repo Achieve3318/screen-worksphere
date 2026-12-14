@@ -64,6 +64,17 @@ export const enrollSchema = loginSchema.extend({
   deviceId: uuidSchema.optional(),
 })
 
+export const joinDeviceSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  device: deviceDescriptorSchema,
+  deviceId: uuidSchema.optional(),
+})
+
+export const claimDeviceSchema = z.object({
+  device: deviceDescriptorSchema,
+  deviceId: uuidSchema.optional(),
+})
+
 export const passwordSchema = z
   .string()
   .min(10)
@@ -263,6 +274,7 @@ export const captureEventQuerySchema = z.object({
   deviceId: uuidSchema.optional(),
   teamId: uuidSchema.optional(),
   display: z.string().trim().min(1).max(128).optional(),
+  order: z.enum(['asc', 'desc']).default('desc'),
 })
 
 export const auditQuerySchema = z.object({
@@ -288,6 +300,8 @@ export const errorCodes = {
 export type ErrorCode = (typeof errorCodes)[keyof typeof errorCodes]
 export type LoginInput = z.infer<typeof loginSchema>
 export type EnrollInput = z.infer<typeof enrollSchema>
+export type JoinDeviceInput = z.infer<typeof joinDeviceSchema>
+export type ClaimDeviceInput = z.infer<typeof claimDeviceSchema>
 export type RegisterInput = z.infer<typeof registerSchema>
 function requireAssetNetwork(value: { asset: string; network: string }, ctx: z.RefinementCtx) {
   const allowed = networksForAsset[value.asset as keyof typeof networksForAsset]

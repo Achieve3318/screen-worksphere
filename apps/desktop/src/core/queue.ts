@@ -184,6 +184,12 @@ export class ScreenshotQueue {
     return changed
   }
 
+  adoptDevice(deviceId: string): void {
+    this.db
+      .prepare(`UPDATE screenshots SET device_id = ? WHERE device_id != ?`)
+      .run(deviceId, deviceId)
+  }
+
   discardOtherDevices(deviceId: string): string[] {
     const rows = this.db
       .prepare(

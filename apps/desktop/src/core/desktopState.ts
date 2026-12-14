@@ -47,6 +47,8 @@ export type WeekDayTotal = {
 
 export type DesktopState = {
   signedIn: boolean
+  registered: boolean
+  checkingRegistration: boolean
   userName: string | null
   userEmail: string | null
   userRole: string | null

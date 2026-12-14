@@ -1,9 +1,9 @@
-import { mkdir } from 'node:fs/promises'
+import { mkdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { buildApp } from './app.js'
 import { createDb } from './db.js'
 import { parseEnv } from './env.js'
-import { runRetention } from './services/screenshots.js'
+import { relocateStoredScreenshots, runRetention } from './services/screenshots.js'
 import { LocalFilesystemStorage, S3CompatibleStorage, type ScreenshotStorage } from './storage.js'
 
 const env = parseEnv()
@@ -60,4 +60,10 @@ process.on('SIGTERM', () => {
   void close().then(() => process.exit(0))
 })
 
+const relocated = await relocateStoredScreenshots(database.db, storage, (message) => {
+  app.log.info(message)
+})
+if (relocated.moved > 0 && relocated.missing === 0 && env.STORAGE_DRIVER === 'local') {
+  await rm(path.join(path.resolve(env.STORAGE_LOCAL_DIR), 'orgs'), { recursive: true, force: true })
+}
 await app.listen({ host: env.HOST, port: env.PORT })

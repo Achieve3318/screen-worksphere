@@ -34,6 +34,8 @@ type EventItem = {
 
 type Option = { id: string; name: string }
 
+type MinuteSpan = { start: number; end: number }
+
 type DayActivity = {
   date: string
   count: number
@@ -41,6 +43,7 @@ type DayActivity = {
   totalMs?: number
   activeMs?: number
   hours: number[]
+  spans?: MinuteSpan[][]
 }
 
 export default function ScreenshotsPage() {
@@ -54,6 +57,16 @@ export default function ScreenshotsPage() {
   const [users, setUsers] = useState<Option[]>([])
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [hasMore, setHasMore] = useState(false)
+  const sentinelRef = useRef<HTMLDivElement>(null)
+  const pagingRef = useRef({
+    cursor: null as string | null,
+    buffer: [] as EventItem[],
+    busy: false,
+    hasMore: false,
+  })
+  const listAbortRef = useRef<AbortController | null>(null)
   const [open, setOpen] = useState<{ eventIndex: number; shotIndex: number } | null>(null)
   const [search, setSearch] = useState('')
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
@@ -137,49 +150,113 @@ export default function ScreenshotsPage() {
   }, [month, userId, timeZone, reloadKey])
 
   useEffect(() => {
-    const params = new URLSearchParams({
-      limit: '50',
-      from: new Date(`${day}T00:00:00`).toISOString(),
-      to: new Date(`${day}T23:59:59.999`).toISOString(),
-    })
+    listAbortRef.current?.abort()
+    const controller = new AbortController()
+    listAbortRef.current = controller
+    pagingRef.current = { cursor: null, buffer: [], busy: true, hasMore: false }
     if (!userId) {
       setLoading(false)
+      setLoadingMore(false)
+      setHasMore(false)
       setItems([])
+      pagingRef.current.busy = false
       return
     }
-    params.set('userId', userId)
-    const controller = new AbortController()
     let cancelled = false
     setLoading(true)
+    setLoadingMore(false)
     setError(null)
     setItems([])
-    void (async () => {
-      const collected: EventItem[] = []
-      let cursor: string | null = null
-      for (let page = 0; page < 40; page += 1) {
-        if (cancelled) return
-        if (cursor) params.set('cursor', cursor)
-        const body = await api<{ items: EventItem[]; nextCursor: string | null }>(
-          `/api/v1/capture-events?${params.toString()}`,
-          { signal: controller.signal },
-        )
-        collected.push(...body.items)
-        if (!body.nextCursor) break
-        cursor = body.nextCursor
-      }
-      if (cancelled) return
-      setItems([...collected].reverse())
-      setLoading(false)
-    })().catch((caught: unknown) => {
-      if (cancelled || isAbort(caught)) return
-      setLoading(false)
-      setError(caught instanceof Error ? caught.message : 'Screenshots could not be loaded.')
+    setHasMore(false)
+    const range = dayRange(day, hour)
+    void collectShots({
+      userId,
+      from: range.from,
+      to: range.to,
+      order: newestFirst ? 'desc' : 'asc',
+      cursor: null,
+      buffer: [],
+      signal: controller.signal,
     })
+      .then((page) => {
+        if (cancelled) return
+        pagingRef.current = {
+          cursor: page.cursor,
+          buffer: page.buffer,
+          busy: false,
+          hasMore: page.hasMore,
+        }
+        setItems(page.items)
+        setHasMore(page.hasMore)
+        setLoading(false)
+      })
+      .catch((caught: unknown) => {
+        if (cancelled || isAbort(caught)) return
+        pagingRef.current.busy = false
+        setLoading(false)
+        setError(caught instanceof Error ? caught.message : 'Screenshots could not be loaded.')
+      })
     return () => {
       cancelled = true
       controller.abort()
     }
-  }, [day, userId, reloadKey])
+  }, [day, userId, hour, newestFirst, reloadKey])
+
+  useEffect(() => {
+    const node = sentinelRef.current
+    if (!node || loading || !hasMore) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) void loadOlderShots()
+      },
+      { rootMargin: '320px' },
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+
+    async function loadOlderShots() {
+      const paging = pagingRef.current
+      if (paging.busy || !paging.hasMore || !userId) return
+      const controller = new AbortController()
+      listAbortRef.current = controller
+      paging.busy = true
+      setLoadingMore(true)
+      setError(null)
+      try {
+        const range = dayRange(day, hour)
+        const page = await collectShots({
+          userId,
+          from: range.from,
+          to: range.to,
+          order: newestFirst ? 'desc' : 'asc',
+          cursor: paging.cursor,
+          buffer: paging.buffer,
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted) {
+          if (pagingRef.current === paging) paging.busy = false
+          return
+        }
+        pagingRef.current = {
+          cursor: page.cursor,
+          buffer: page.buffer,
+          busy: false,
+          hasMore: page.hasMore,
+        }
+        setItems((current) => {
+          const seen = new Set(current.map((event) => event.id))
+          return [...current, ...page.items.filter((event) => !seen.has(event.id))]
+        })
+        setHasMore(page.hasMore)
+      } catch (caught) {
+        if (isAbort(caught)) return
+        paging.busy = false
+        setError(caught instanceof Error ? caught.message : 'Screenshots could not be loaded.')
+      } finally {
+        if (!controller.signal.aborted) setLoadingMore(false)
+      }
+    }
+  }, [loading, hasMore, items.length, day, userId, hour, newestFirst])
 
   const activity = useMemo(() => new Map(days.map((entry) => [entry.date, entry])), [days])
   const selected = activity.get(day)
@@ -224,7 +301,8 @@ export default function ScreenshotsPage() {
   const groups = useMemo(() => groupEvents(orderedShots, newestFirst), [orderedShots, newestFirst])
   const previousCount = activity.get(shiftDay(day, -1))?.count ?? 0
   const visibleShotCount = visible.reduce((sum, event) => sum + event.screenshots.length, 0)
-  const shotCount = hour == null ? (selected?.count ?? visibleShotCount) : visibleShotCount
+  const shotCount =
+    hour == null ? (selected?.count ?? visibleShotCount) : (selected?.hours?.[hour] ?? visibleShotCount)
   const shotDelta =
     previousCount === 0 ? null : Math.round(((shotCount - previousCount) / previousCount) * 100)
   const peopleToday = new Set(visible.map((event) => event.user.id)).size
@@ -326,7 +404,8 @@ export default function ScreenshotsPage() {
             day={day}
             today={today}
             hour={hour}
-            events={items}
+            hourCounts={activity.get(day)?.hours ?? []}
+            hourSpans={activity.get(day)?.spans ?? []}
             activity={activity}
             confirmedHours={
               userId
@@ -518,6 +597,11 @@ export default function ScreenshotsPage() {
             </section>
             )
           })}
+          {hasMore ? (
+            <div ref={sentinelRef} className="py-4 text-center text-sm text-[var(--sv-muted)]">
+              {loadingMore ? 'Loading more screenshots…' : 'Scroll for more screenshots'}
+            </div>
+          ) : null}
         </div>
       </div>
       {open ? (
@@ -828,14 +912,29 @@ function Filter({
   )
 }
 
+function spanLabel(hour: number, span: MinuteSpan): string {
+  return `${clock(hour, span.start)} – ${clock(hour, span.end)}`
+}
+
+function clock(hour: number, minute: number): string {
+  const at = minute >= 60 ? hour + 1 : hour
+  const shown = minute >= 60 ? 0 : minute
+  const wrapped = ((at % 24) + 24) % 24
+  const suffix = wrapped < 12 ? 'AM' : 'PM'
+  const face = wrapped % 12 === 0 ? 12 : wrapped % 12
+  return `${face}:${String(shown).padStart(2, '0')} ${suffix}`
+}
+
 function HourPicker({
   hour,
-  events,
+  hourCounts,
+  hourSpans,
   confirmedHours,
   onHour,
 }: {
   hour: number | null
-  events: EventItem[]
+  hourCounts: number[]
+  hourSpans: MinuteSpan[][]
   confirmedHours: Set<number>
   onHour: (hour: number) => void
 }) {
@@ -843,8 +942,16 @@ function HourPicker({
     <div className="px-1 pb-4">
       <div className="grid w-full grid-cols-[repeat(25,minmax(0,1fr))] gap-1">
         {Array.from({ length: 25 }, (_, value) => {
+          const count = value < 24 ? (hourCounts[value] ?? 0) : 0
+          const spans = value < 24 ? (hourSpans[value] ?? []) : []
           const coverage =
-            value < 24 ? hourCoverage(events, value) : { count: 0, label: '', spans: [] as { start: number; end: number }[] }
+            value < 24
+              ? {
+                  count,
+                  label: spans.map((span) => spanLabel(value, span)).join(', '),
+                  spans,
+                }
+              : { count: 0, label: '', spans: [] as MinuteSpan[] }
           const selected = hour === value
           const confirmed = confirmedHours.has(value)
           const label = `${value}:00`
@@ -897,42 +1004,13 @@ function HourPicker({
   )
 }
 
-function hourCoverage(events: EventItem[], hour: number): {
-  count: number
-  label: string
-  spans: { start: number; end: number }[]
-} {
-  const minutes = new Set<number>()
-  let count = 0
-  for (const event of events) {
-    if (event.screenshots.length === 0) continue
-    const date = new Date(event.capturedAt)
-    if (date.getHours() !== hour) continue
-    minutes.add(date.getMinutes())
-    count += event.screenshots.length
-  }
-  const spans: { start: number; end: number }[] = []
-  for (const minute of [...minutes].sort((left, right) => left - right)) {
-    const current = spans.at(-1)
-    if (current && minute <= current.end) current.end = minute + 1
-    else spans.push({ start: minute, end: minute + 1 })
-  }
-  const label = spans
-    .map((span) => `${clock(hour, span.start)} – ${clock(hour, span.end - 1)}`)
-    .join(', ')
-  return { count, label, spans }
-}
-
-function clock(hour: number, minute: number): string {
-  return `${hour}:${String(minute).padStart(2, '0')}`
-}
-
 function MonthStrip({
   month,
   day,
   today,
   hour,
-  events,
+  hourCounts,
+  hourSpans,
   activity,
   confirmedHours,
   onMonth,
@@ -944,7 +1022,8 @@ function MonthStrip({
   day: string
   today: string
   hour: number | null
-  events: EventItem[]
+  hourCounts: number[]
+  hourSpans: MinuteSpan[][]
   activity: Map<string, DayActivity>
   confirmedHours: Set<number>
   onMonth: (month: Date) => void
@@ -1019,7 +1098,13 @@ function MonthStrip({
           })}
         </div>
       </div>
-      <HourPicker hour={hour} events={events} confirmedHours={confirmedHours} onHour={onHour} />
+      <HourPicker
+        hour={hour}
+        hourCounts={hourCounts}
+        hourSpans={hourSpans}
+        confirmedHours={confirmedHours}
+        onHour={onHour}
+      />
     </div>
   )
 }
@@ -1228,6 +1313,78 @@ function hourLabel(hour: number): string {
 
 function isAbort(error: unknown): boolean {
   return error instanceof Error && error.name === 'AbortError'
+}
+
+const SHOT_PAGE = 8
+
+function dayRange(day: string, hour: number | null): { from: string; to: string } {
+  if (hour == null) {
+    return {
+      from: new Date(`${day}T00:00:00`).toISOString(),
+      to: new Date(`${day}T23:59:59.999`).toISOString(),
+    }
+  }
+  const start = new Date(`${day}T00:00:00`)
+  start.setHours(hour, 0, 0, 0)
+  const end = new Date(start)
+  end.setMinutes(59, 59, 999)
+  return { from: start.toISOString(), to: end.toISOString() }
+}
+
+function screenshotCount(events: EventItem[]): number {
+  return events.reduce((sum, event) => sum + event.screenshots.length, 0)
+}
+
+function takeShots(events: EventItem[], target: number): { taken: EventItem[]; rest: EventItem[] } {
+  let count = 0
+  const taken: EventItem[] = []
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]!
+    if (count >= target) return { taken, rest: events.slice(index) }
+    taken.push(event)
+    count += event.screenshots.length
+  }
+  return { taken, rest: [] }
+}
+
+async function collectShots(input: {
+  userId: string
+  from: string
+  to: string
+  order: 'asc' | 'desc'
+  cursor: string | null
+  buffer: EventItem[]
+  signal: AbortSignal
+}): Promise<{ items: EventItem[]; buffer: EventItem[]; cursor: string | null; hasMore: boolean }> {
+  const buffer = input.buffer.filter((event) => event.screenshots.length > 0)
+  let cursor = input.cursor
+  let fetched = false
+  for (let attempt = 0; screenshotCount(buffer) < SHOT_PAGE && attempt < 8; attempt += 1) {
+    if (fetched && !cursor) break
+    const params = new URLSearchParams({
+      limit: String(SHOT_PAGE),
+      from: input.from,
+      to: input.to,
+      userId: input.userId,
+      order: input.order,
+    })
+    if (cursor) params.set('cursor', cursor)
+    const page = await api<{ items: EventItem[]; nextCursor: string | null }>(
+      `/api/v1/capture-events?${params.toString()}`,
+      { signal: input.signal },
+    )
+    fetched = true
+    buffer.push(...page.items.filter((event) => event.screenshots.length > 0))
+    cursor = page.nextCursor
+    if (!page.nextCursor) break
+  }
+  const split = takeShots(buffer, SHOT_PAGE)
+  return {
+    items: split.taken,
+    buffer: split.rest,
+    cursor,
+    hasMore: split.rest.length > 0 || Boolean(cursor),
+  }
 }
 
 function Thumb({ path, fallback, alt }: { path: string; fallback?: string; alt: string }) {

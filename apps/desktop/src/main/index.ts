@@ -36,9 +36,6 @@ function rebuildTray(state: ReturnType<DesktopRuntime['snapshot']>): void {
     state,
     icon: trayImage(),
     onOpen: () => showWindow(),
-    onSignOut: () => {
-      void runtime.logout().then(() => broadcast())
-    },
   })
 }
 
@@ -149,28 +146,9 @@ if (!app.requestSingleInstanceLock()) {
     await runtime.init()
     const { ipcMain } = await import('electron')
     ipcMain.handle('state:get', () => runtime.snapshot())
-    ipcMain.handle('state:login', async (_event, payload: unknown) => {
-      const body = z
-        .object({ email: z.string().email(), password: z.string().min(1) })
-        .parse(payload)
-      await runtime.login(body.email, body.password)
-      return runtime.snapshot()
-    })
-    ipcMain.handle('state:teams', async () => runtime.listTeams())
-    ipcMain.handle('state:register', async (_event, payload: unknown) => {
-      const body = z
-        .object({
-          name: z.string().trim().min(1).max(120),
-          email: z.string().email(),
-          password: z.string().min(1),
-          teamId: z.string().uuid(),
-        })
-        .parse(payload)
-      await runtime.register(body.name, body.email, body.password, body.teamId)
-      return runtime.snapshot()
-    })
-    ipcMain.handle('state:logout', async () => {
-      await runtime.logout()
+    ipcMain.handle('state:join', async (_event, payload: unknown) => {
+      const body = z.object({ name: z.string().trim().min(1).max(120) }).parse(payload)
+      await runtime.join(body.name)
       return runtime.snapshot()
     })
     ipcMain.handle('state:start', async () => {

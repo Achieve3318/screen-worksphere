@@ -12,6 +12,8 @@ import {
   createTeamSchema,
   createUserSchema,
   enrollSchema,
+  joinDeviceSchema,
+  claimDeviceSchema,
   loginSchema,
   monitoringSessionsSchema,
   financeEntrySchema,
@@ -173,6 +175,36 @@ export async function buildApp(
   }))
 
   app.get(
+    '/api/v1/ws/online',
+    { websocket: true, config: { rateLimit: false } },
+    (socket) => {
+      const send = (message: unknown) => {
+        if (socket.readyState !== socket.OPEN) return
+        try {
+          socket.send(JSON.stringify(message))
+        } catch {
+          // The close handler ends the ping loop.
+        }
+      }
+      send({ type: 'ready' })
+      const ping = setInterval(() => {
+        if (socket.readyState === socket.OPEN) send({ type: 'ping' })
+        else clearInterval(ping)
+      }, 25_000)
+      socket.on('close', () => clearInterval(ping))
+      socket.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+        let message: { type?: string } | null = null
+        try {
+          message = JSON.parse(String(raw)) as { type?: string }
+        } catch {
+          return
+        }
+        if (message?.type === 'pong') return
+      })
+    },
+  )
+
+  app.get(
     '/api/v1/ws',
     { websocket: true, config: { rateLimit: false } },
     async (socket, request) => {
@@ -278,6 +310,28 @@ export async function buildApp(
     async (request) => {
       const body = registerSchema.parse(request.body)
       return identity.registerUser(deps.db, body, meta(request))
+    },
+  )
+
+  app.post(
+    '/api/v1/devices/claim',
+    limit(30, '10 minutes', deps.env.rateLimitDisabled),
+    async (request, reply) => {
+      const body = claimDeviceSchema.parse(request.body)
+      const session = await identity.claimExistingDevice(deps.db, deps.env, body, meta(request))
+      setRefreshCookie(reply, request, session.refreshToken)
+      return wantsDesktopToken(request) ? session : { ...session, refreshToken: undefined }
+    },
+  )
+
+  app.post(
+    '/api/v1/devices/join',
+    limit(8, '10 minutes', deps.env.rateLimitDisabled),
+    async (request, reply) => {
+      const body = joinDeviceSchema.parse(request.body)
+      const session = await identity.joinWithName(deps.db, deps.env, body, meta(request))
+      setRefreshCookie(reply, request, session.refreshToken)
+      return wantsDesktopToken(request) ? session : { ...session, refreshToken: undefined }
     },
   )
 

@@ -18,17 +18,7 @@ const api = {
     ipcRenderer.on('state:error', listener)
     return () => ipcRenderer.removeListener('state:error', listener)
   },
-  login: (email: string, password: string): Promise<DesktopState> =>
-    ipcRenderer.invoke('state:login', { email, password }),
-  listTeams: (): Promise<{ id: string; name: string; organizationName: string }[]> =>
-    ipcRenderer.invoke('state:teams'),
-  register: (input: {
-    name: string
-    email: string
-    password: string
-    teamId: string
-  }): Promise<DesktopState> => ipcRenderer.invoke('state:register', input),
-  logout: (): Promise<DesktopState> => ipcRenderer.invoke('state:logout'),
+  join: (name: string): Promise<DesktopState> => ipcRenderer.invoke('state:join', { name }),
   start: (): Promise<DesktopState> => ipcRenderer.invoke('state:start'),
   stop: (): Promise<DesktopState> => ipcRenderer.invoke('state:stop'),
   upload: (): Promise<DesktopState> => ipcRenderer.invoke('state:upload'),

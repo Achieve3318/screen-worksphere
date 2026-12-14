@@ -1,10 +1,12 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import type { OrgRole } from '@screenvault/shared'
 import { effectiveIntervalSeconds } from '@screenvault/shared'
 import {
   errorCodes,
   type CreateUserInput,
   type PolicyInput,
+  type JoinDeviceInput,
+  type ClaimDeviceInput,
   type RegisterInput,
   type UpdateUserInput,
 } from '@screenvault/types'
@@ -328,6 +330,203 @@ export async function enrollDevice(
   }
 }
 
+export async function joinWithName(
+  db: Db,
+  env: Env,
+  input: JoinDeviceInput,
+  meta: RequestMeta,
+) {
+  const organization = withId(await db.Organization.findOne().sort({ createdAt: 1 }).lean())
+  if (!organization) {
+    throw new ApiError(404, errorCodes.NOT_FOUND, 'This server is not set up yet.')
+  }
+  const name = input.name.trim()
+  const existing = input.deviceId
+    ? withId(await db.Device.findById(input.deviceId).lean())
+    : null
+  if (existing?.revokedAt) {
+    throw new ApiError(
+      403,
+      errorCodes.DEVICE_REVOKED,
+      'This device was revoked and needs reauthorization.',
+    )
+  }
+  if (existing && existing.organizationId === organization.id) {
+    const user = await userForDevice(db, existing)
+    if (user === 'disabled') {
+      throw new ApiError(403, errorCodes.USER_DISABLED, 'This account is disabled.')
+    }
+    if (user) {
+      await db.Device.findByIdAndUpdate(existing.id, {
+        $set: {
+          name: input.device.name,
+          platform: input.device.platform,
+          osVersion: input.device.osVersion,
+          appVersion: input.device.appVersion,
+          lastSeenAt: new Date(),
+        },
+      })
+      const session = await issueSession(db, env, user, existing.id, meta)
+      return sessionFor(session, existing.id, user, organization)
+    }
+  }
+
+  let team = withId(
+    await db.Team.findOne({ organizationId: organization.id }).sort({ createdAt: 1 }).lean(),
+  )
+  if (!team) {
+    team = withId(
+      (await db.Team.create({ organizationId: organization.id, name: 'Desktop' })).toObject(),
+    )
+  }
+  const user = await db.User.create({
+    organizationId: organization.id,
+    email: `${randomUUID()}@members.screenvault.local`,
+    name,
+    role: 'MEMBER',
+    passwordHash: await hashPassword(randomBytes(32).toString('base64url')),
+  })
+  const row = withId(user.toObject())!
+  if (team) {
+    await db.TeamMember.create({ teamId: team.id, userId: row.id, teamRole: 'MEMBER' })
+  }
+  const deviceId = randomUUID()
+  await db.Device.create({
+    _id: deviceId,
+    organizationId: organization.id,
+    userId: row.id,
+    name: input.device.name,
+    platform: input.device.platform,
+    osVersion: input.device.osVersion,
+    appVersion: input.device.appVersion,
+  })
+  await writeAudit(db, {
+    organizationId: organization.id,
+    actorUserId: row.id,
+    action: 'user.registered',
+    resourceType: 'user',
+    resourceId: row.id,
+    metadata: { name },
+    ...meta,
+  })
+  await writeAudit(db, {
+    organizationId: organization.id,
+    actorUserId: row.id,
+    action: 'device.enrolled',
+    resourceType: 'device',
+    resourceId: deviceId,
+    metadata: { platform: input.device.platform, name: input.device.name },
+    ...meta,
+  })
+  const session = await issueSession(db, env, row, deviceId, meta)
+  return sessionFor(session, deviceId, row, organization)
+}
+
+export async function claimExistingDevice(
+  db: Db,
+  env: Env,
+  input: ClaimDeviceInput,
+  meta: RequestMeta,
+) {
+  const byId = input.deviceId ? withId(await db.Device.findById(input.deviceId).lean()) : null
+  if (byId?.revokedAt) {
+    throw new ApiError(
+      403,
+      errorCodes.DEVICE_REVOKED,
+      'This device was revoked and needs reauthorization.',
+    )
+  }
+  const matched = await findLiveDevice(db, byId, input.device.name)
+  if (!matched) {
+    throw new ApiError(404, errorCodes.NOT_FOUND, 'This computer is not registered yet.')
+  }
+  const { device, user } = matched
+  const organization = withId(await db.Organization.findById(device.organizationId).lean())
+  if (!organization) {
+    throw new ApiError(404, errorCodes.NOT_FOUND, 'This server is not set up yet.')
+  }
+  await db.Device.findByIdAndUpdate(device.id, {
+    $set: {
+      ...(byId ? {} : { name: input.device.name }),
+      platform: input.device.platform,
+      osVersion: input.device.osVersion,
+      appVersion: input.device.appVersion,
+      lastSeenAt: new Date(),
+    },
+  })
+  const session = await issueSession(db, env, user, device.id, meta)
+  return sessionFor(session, device.id, user, organization)
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+type LiveUser = { id: string; email: string; name: string; role: string; organizationId: string }
+
+/** A device whose user was deleted is not a registration. Drop it and keep looking. */
+async function userForDevice(
+  db: Db,
+  device: { id: string; userId: string },
+): Promise<LiveUser | 'disabled' | null> {
+  const user = withId(await db.User.findById(device.userId).lean())
+  if (user?.disabledAt) return 'disabled'
+  if (!user) {
+    await db.Device.deleteOne({ _id: device.id })
+    await db.RefreshToken.deleteMany({ deviceId: device.id })
+    return null
+  }
+  return user
+}
+
+async function findLiveDevice(
+  db: Db,
+  byId: { id: string; userId: string; revokedAt?: Date | null; organizationId: string } | null,
+  hostName: string,
+): Promise<{ device: { id: string; organizationId: string }; user: LiveUser } | null> {
+  if (byId) {
+    const user = await userForDevice(db, byId)
+    if (user === 'disabled') {
+      throw new ApiError(403, errorCodes.USER_DISABLED, 'This account is disabled.')
+    }
+    if (user) return { device: byId, user }
+  }
+  const host = hostName.trim()
+  const rows = await db.Device.find({
+    revokedAt: null,
+    name: { $regex: `^${escapeRegex(host)}$`, $options: 'i' },
+  })
+    .sort({ lastSeenAt: -1 })
+    .limit(10)
+    .lean()
+  for (const raw of rows) {
+    const device = withId(raw)
+    if (!device || device.id === byId?.id) continue
+    const user = await userForDevice(db, device)
+    if (user && user !== 'disabled') return { device, user }
+  }
+  return null
+}
+
+function sessionFor(
+  session: { accessToken: string; refreshToken: string; expiresIn: number },
+  deviceId: string,
+  user: { id: string; email: string; name: string; role: string },
+  organization: { id: string; name: string; slug: string },
+) {
+  return {
+    ...session,
+    deviceId,
+    user: {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      organization: { id: organization.id, name: organization.name, slug: organization.slug },
+    },
+  }
+}
+
 export async function rotateRefreshToken(
   db: Db,
   env: Env,
@@ -595,6 +794,9 @@ export async function deleteUser(
       .lean(),
   ])
   await db.User.findByIdAndDelete(userId)
+  await db.Device.deleteMany({ userId })
+  await db.RefreshToken.deleteMany({ userId })
+  await db.TeamMember.deleteMany({ userId })
   const keys = [
     ...shots.flatMap((shot) => [shot.storageKey, shot.thumbnailStorageKey]),
     ...payments.map((row) => row.fileKey),

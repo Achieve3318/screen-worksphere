@@ -2,6 +2,7 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { copyFile, mkdir, readFile, rename, rm, writeFile, access } from 'node:fs/promises'
 import path from 'node:path'
 import {
+  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -19,6 +20,7 @@ export interface ScreenshotStorage {
   put(key: string, body: Buffer, contentType: string): Promise<void>
   get(key: string): Promise<StoredObject | null>
   delete(key: string): Promise<void>
+  rename(from: string, to: string): Promise<void>
   exists(key: string): Promise<boolean>
   getSignedReadUrl(key: string, ttlSeconds: number): Promise<string>
 }
@@ -35,12 +37,92 @@ export function assertSafeKey(key: string): void {
   }
 }
 
-export function originalObjectKey(organizationId: string, screenshotId: string): string {
-  return `orgs/${organizationId}/originals/${screenshotId}`
+export function sanitizeUserFolder(name: string): string {
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
+    .trim()
+    .slice(0, 80)
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'Unknown'
+  return cleaned
 }
 
-export function thumbnailObjectKey(organizationId: string, screenshotId: string): string {
-  return `orgs/${organizationId}/thumbnails/${screenshotId}.webp`
+export function imageExtension(contentType: string): string {
+  switch (contentType.split(';')[0]?.trim()) {
+    case 'image/jpeg':
+      return '.jpg'
+    case 'image/png':
+      return '.png'
+    case 'image/gif':
+      return '.gif'
+    case 'image/webp':
+      return '.webp'
+    default:
+      return '.webp'
+  }
+}
+
+export function contentTypeFromKey(key: string): string {
+  const lower = key.toLowerCase()
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.gif')) return 'image/gif'
+  if (lower.endsWith('.webp')) return 'image/webp'
+  return 'application/octet-stream'
+}
+
+export function captureFileStamp(capturedAt: Date, timeZone: string): string {
+  let zone = timeZone
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: zone })
+  } catch {
+    zone = 'UTC'
+  }
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: zone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(capturedAt)
+  const value = (type: string) => parts.find((part) => part.type === type)?.value ?? '00'
+  const hour = value('hour') === '24' ? '00' : value('hour')
+  return `${value('year')}-${value('month')}-${value('day')}_${hour}-${value('minute')}-${value('second')}`
+}
+
+export function allocateUserImageKey(input: {
+  folder: string
+  capturedAt: Date
+  timeZone: string
+  displayIndex: number
+  contentType: string
+  taken: Set<string>
+}): string {
+  const stamp = captureFileStamp(input.capturedAt, input.timeZone)
+  const extension = imageExtension(input.contentType)
+  const preferred = input.displayIndex > 0 ? `${stamp}_${input.displayIndex + 1}` : stamp
+  let name = `${preferred}${extension}`
+  let key = `users/${input.folder}/${name}`
+  let suffix = input.displayIndex > 0 ? input.displayIndex + 2 : 2
+  while (input.taken.has(key)) {
+    name = `${stamp}_${suffix}${extension}`
+    key = `users/${input.folder}/${name}`
+    suffix += 1
+  }
+  input.taken.add(key)
+  return key
+}
+
+export function thumbnailKeyFor(originalKey: string): string {
+  const slash = originalKey.lastIndexOf('/')
+  const directory = slash >= 0 ? originalKey.slice(0, slash) : ''
+  const file = slash >= 0 ? originalKey.slice(slash + 1) : originalKey
+  const base = file.includes('.') ? file.replace(/\.[^.]+$/, '') : file
+  return `${directory}/thumbnails/${base}.webp`
 }
 
 type SignerPayload = { key: string; exp: number }
@@ -93,8 +175,9 @@ export class LocalFilesystemStorage implements ScreenshotStorage {
     await mkdir(path.dirname(full), { recursive: true })
     const temporary = `${full}.${randomUUID()}.tmp`
     await writeFile(temporary, body)
-    await writeFile(`${full}.content-type`, contentType)
     await replaceFile(temporary, full)
+    if (contentTypeFromKey(key) === contentType) await rm(`${full}.content-type`, { force: true })
+    else await writeFile(`${full}.content-type`, contentType)
   }
 
   async get(key: string): Promise<StoredObject | null> {
@@ -102,7 +185,7 @@ export class LocalFilesystemStorage implements ScreenshotStorage {
     try {
       const [body, contentType] = await Promise.all([
         readFile(full),
-        readFile(`${full}.content-type`, 'utf8').catch(() => 'application/octet-stream'),
+        readFile(`${full}.content-type`, 'utf8').catch(() => contentTypeFromKey(key)),
       ])
       return { body, contentType }
     } catch (error) {
@@ -115,6 +198,15 @@ export class LocalFilesystemStorage implements ScreenshotStorage {
     const full = this.resolve(key)
     await rm(full, { force: true })
     await rm(`${full}.content-type`, { force: true })
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    const source = this.resolve(from)
+    const target = this.resolve(to)
+    await mkdir(path.dirname(target), { recursive: true })
+    await rename(source, target)
+    await rm(`${source}.content-type`, { force: true })
+    await rm(`${target}.content-type`, { force: true })
   }
 
   async exists(key: string): Promise<boolean> {
@@ -152,6 +244,16 @@ export class MemoryStorage implements ScreenshotStorage {
 
   async delete(key: string): Promise<void> {
     this.objects.delete(key)
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    assertSafeKey(from)
+    assertSafeKey(to)
+    const found = this.objects.get(from)
+    if (!found) throw new Error('Stored object was not found.')
+    if (this.objects.has(to)) throw new Error('Stored object already exists.')
+    this.objects.set(to, found)
+    this.objects.delete(from)
   }
 
   async exists(key: string): Promise<boolean> {
@@ -221,6 +323,19 @@ export class S3CompatibleStorage implements ScreenshotStorage {
   async delete(key: string): Promise<void> {
     assertSafeKey(key)
     await this.client.send(new DeleteObjectCommand({ Bucket: this.config.bucket, Key: key }))
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    assertSafeKey(from)
+    assertSafeKey(to)
+    await this.client.send(
+      new CopyObjectCommand({
+        Bucket: this.config.bucket,
+        CopySource: `${this.config.bucket}/${from}`,
+        Key: to,
+      }),
+    )
+    await this.delete(from)
   }
 
   async exists(key: string): Promise<boolean> {
