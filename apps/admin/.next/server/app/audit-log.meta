@@ -1,0 +1,34 @@
+{
+  "headers": {
+    "x-nextjs-stale-time": "300",
+    "x-nextjs-prerender": "1",
+    "x-next-cache-tags": "_N_T_/layout,_N_T_/audit-log/layout,_N_T_/audit-log/page,_N_T_/audit-log"
+  },
+  "segmentPaths": [
+    "/_tree",
+    "/_full",
+    "/audit-log/__PAGE__"
+  ],
+  "prefetchHints": {
+    "hints": 64,
+    "slots": {
+      "children": {
+        "hints": 96,
+        "slots": {
+          "children": {
+            "hints": 160,
+            "slots": null
+          }
+        }
+      }
+    }
+  },
+  "routeCache": {
+    "key": "/route-cache/APP_PAGE/3ce760b2a8ccc7c9a0debf5ded49d0a21b0b28915deba2152315ba2b16ac87d2/$/audit-log",
+    "owner": {
+      "kind": "APP_PAGE",
+      "sourceRoute": "/audit-log/page"
+    },
+    "isFallback": false
+  }
+}

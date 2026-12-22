@@ -1,0 +1,1 @@
+{"version":3,"file":"brand.js","sourceRoot":"","sources":["../src/brand.ts"],"names":[],"mappings":"AAAA;;;;GAIG;AACH,MAAM,CAAC,MAAM,KAAK,GAAG;IACnB,WAAW,EAAE,YAAY;IACzB,WAAW,EAAE,aAAa;IAC1B,aAAa,EAAE,QAAQ;IACvB,KAAK,EAAE,SAAS;IAChB,SAAS,EAAE,mBAAmB;IAC9B,2EAA2E;IAC3E,WAAW,EAAE,aAAa;CAClB,CAAA"}

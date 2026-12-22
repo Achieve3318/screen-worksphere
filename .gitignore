@@ -1,7 +1,4 @@
 node_modules
-dist
-.next
-out
 coverage
 .turbo
 .env
@@ -11,8 +8,14 @@ apps/desktop/.env.production
 *.log
 apps/api/src/generated
 apps/api/data
-apps/desktop/out
-apps/desktop/release
 .DS_Store
 Thumbs.db
 *.tsbuildinfo
+
+# Next compile cache and the dev server output. Production uses the rest of .next.
+apps/admin/.next/cache
+apps/admin/.next/dev
+
+# GitHub rejects files larger than 100 MB.
+apps/desktop/release/*.exe
+apps/desktop/release/win-unpacked/WorkSphere.exe

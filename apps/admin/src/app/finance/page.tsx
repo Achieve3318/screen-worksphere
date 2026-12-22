@@ -5,6 +5,12 @@ import Link from 'next/link'
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { PageFrame } from '../../components/PageFrame'
 import { api, type SessionUser } from '../../lib/api'
+import {
+  buildFinancePdf,
+  buildFinanceWorkbook,
+  downloadBlob,
+  financeExportName,
+} from '../../lib/financeExport'
 
 type Entry = {
   id: string
@@ -59,6 +65,7 @@ export default function FinancePage() {
   const [gatePassword, setGatePassword] = useState('')
   const [gateError, setGateError] = useState<string | null>(null)
   const [checkingPassword, setCheckingPassword] = useState(false)
+  const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null)
 
   function load(next?: { from?: string; to?: string; user?: string }) {
     const from = next?.from ?? statsFrom
@@ -193,6 +200,36 @@ export default function FinancePage() {
 
   const summary = ledger?.summary
 
+  function currentReport() {
+    if (!ledger) return null
+    return { from: statsFrom, to: statsTo, user, ledger }
+  }
+
+  function exportExcel() {
+    const report = currentReport()
+    if (!report) return
+    setError(null)
+    try {
+      downloadBlob(buildFinanceWorkbook(report), financeExportName(report, 'xlsx'))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'The Excel file could not be created.')
+    }
+  }
+
+  async function exportPdf() {
+    const report = currentReport()
+    if (!report) return
+    setExporting('pdf')
+    setError(null)
+    try {
+      downloadBlob(await buildFinancePdf(report), financeExportName(report, 'pdf'))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'The PDF could not be created.')
+    } finally {
+      setExporting(null)
+    }
+  }
+
   async function unlock(event: FormEvent) {
     event.preventDefault()
     setCheckingPassword(true)
@@ -273,6 +310,21 @@ export default function FinancePage() {
       title="Finance"
       subtitle="Record money coming in and money going out."
       icon={<WalletIcon />}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={quietButton} disabled={!ledger || exporting !== null} onClick={exportExcel}>
+            Export Excel
+          </button>
+          <button
+            type="button"
+            className={quietButton}
+            disabled={!ledger || exporting !== null}
+            onClick={() => void exportPdf()}
+          >
+            {exporting === 'pdf' ? 'Exporting…' : 'Export PDF'}
+          </button>
+        </div>
+      }
     >
       <section className="overflow-hidden rounded-3xl border border-[#e6ece8] bg-white shadow-[0_18px_40px_-28px_rgba(22,56,47,0.55)]">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#eef2ef] px-5 py-4">

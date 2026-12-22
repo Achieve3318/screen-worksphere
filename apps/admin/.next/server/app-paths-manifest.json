@@ -1,0 +1,18 @@
+{
+  "/_not-found/page": "app/_not-found/page.js",
+  "/_global-error/page": "app/_global-error/page.js",
+  "/icon.png/route": "app/icon.png/route.js",
+  "/audit-log/page": "app/audit-log/page.js",
+  "/dashboard/page": "app/dashboard/page.js",
+  "/devices/[id]/page": "app/devices/[id]/page.js",
+  "/devices/page": "app/devices/page.js",
+  "/finance/page": "app/finance/page.js",
+  "/login/page": "app/login/page.js",
+  "/page": "app/page.js",
+  "/payments/page": "app/payments/page.js",
+  "/reports/page": "app/reports/page.js",
+  "/screenshots/page": "app/screenshots/page.js",
+  "/settings/page": "app/settings/page.js",
+  "/users/[id]/page": "app/users/[id]/page.js",
+  "/users/page": "app/users/page.js"
+}

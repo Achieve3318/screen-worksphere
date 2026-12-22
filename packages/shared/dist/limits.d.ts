@@ -1,0 +1,22 @@
+/** Server-enforced capture bounds. Clients also clamp so a bad policy cannot capture continuously. */
+export declare const CAPTURE_INTERVAL_MIN_SECONDS = 30;
+export declare const CAPTURE_INTERVAL_MAX_SECONDS: number;
+export declare const CAPTURE_INTERVAL_DEFAULT_SECONDS = 60;
+export declare const QUALITY_MIN = 40;
+export declare const QUALITY_MAX = 100;
+export declare const QUALITY_DEFAULT = 70;
+export declare const MAX_WIDTH_OPTIONS: readonly [2560, 1920, 1440];
+export type MaxWidthOption = (typeof MAX_WIDTH_OPTIONS)[number];
+export declare const SERVER_RETENTION_DAY_OPTIONS: readonly [30, 60, 90, 180, 365];
+export declare const MAX_SCREENSHOT_BYTES: number;
+export declare const UPLOAD_CONCURRENCY = 3;
+export declare const UPLOAD_SESSION_ITEM_LIMIT = 50;
+export declare const ACCESS_TOKEN_TTL_SECONDS: number;
+export declare const REFRESH_TOKEN_TTL_SECONDS: number;
+export declare const DEVICE_ONLINE_WITHIN_MS: number;
+export declare const USER_ACTIVE_WITHIN_MS: number;
+export declare const LOCAL_STORAGE_STOP_RATIO = 0.95;
+export declare const LOCAL_STORAGE_WARN_RATIO = 0.8;
+export declare const WORK_NOTE_MAX_LENGTH = 500;
+export declare function effectiveIntervalSeconds(value: number): number;
+export declare function isAllowedMaxWidth(value: number | null): value is MaxWidthOption | null;
